@@ -17,9 +17,13 @@ import (
 )
 
 func newTestServer(maxUpload int64) (http.Handler, *store.Store) {
+	return newLimitedServer(maxUpload, 0)
+}
+
+func newLimitedServer(maxUpload, maxData int64) (http.Handler, *store.Store) {
 	st := store.New()
 	static := fstest.MapFS{"index.html": {Data: []byte("<h1>ok</h1>")}}
-	return New(Config{MaxUploadBytes: maxUpload, Loc: time.UTC}, st, static), st
+	return New(Config{MaxUploadBytes: maxUpload, MaxDataBytes: maxData, Loc: time.UTC}, st, static), st
 }
 
 type upload struct {
@@ -220,6 +224,7 @@ func TestGuard(t *testing.T) {
 		{"rebinding host", "evil.example:8080", "", "GET", http.StatusForbidden},
 		{"same-origin post", "localhost:8080", "http://localhost:8080", "POST", http.StatusOK},
 		{"cross-origin post", "localhost:8080", "http://evil.example", "POST", http.StatusForbidden},
+		{"other localhost port", "localhost:8080", "http://localhost:3000", "POST", http.StatusForbidden},
 	}
 	for _, tt := range tests {
 		var req *http.Request
@@ -289,5 +294,66 @@ func TestSearchWholeWord(t *testing.T) {
 	json.Unmarshal(do(t, h, searchReq(`{"text":"db"}`)).Body.Bytes(), &res)
 	if res.Total != 3 {
 		t.Errorf("substring total = %d, want 3", res.Total)
+	}
+}
+
+func TestGuardSecFetchSite(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	for site, want := range map[string]int{
+		"same-origin": http.StatusOK, "none": http.StatusOK,
+		"same-site": http.StatusForbidden, "cross-site": http.StatusForbidden,
+	} {
+		req := searchReq(`{}`)
+		req.Header.Set("Sec-Fetch-Site", site) // no Origin header
+		if rec := do(t, h, req); rec.Code != want {
+			t.Errorf("Sec-Fetch-Site %s: status = %d, want %d", site, rec.Code, want)
+		}
+	}
+}
+
+func TestMemoryLimit(t *testing.T) {
+	const limit = 100 * store.EntryOverhead
+	h, st := newLimitedServer(1<<20, limit)
+
+	// A small gzip that expands far past the limit is stopped while parsing.
+	bomb := gz(t, strings.Repeat("a\n", 1_000_000))
+	if len(bomb) > 10_000 {
+		t.Fatalf("test gzip is %d bytes", len(bomb))
+	}
+	rec := do(t, h, uploadReq(t, upload{"bomb.log.gz", bomb}))
+	if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "메모리 한도") {
+		t.Fatalf("bomb: status %d: %s", rec.Code, rec.Body)
+	}
+	// Long lines hit the byte cap rather than the entry cap.
+	rec = do(t, h, uploadReq(t, upload{"wide.log", []byte(strings.Repeat("x", limit+1))}))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("wide: status %d: %s", rec.Code, rec.Body)
+	}
+	if st.Used() != 0 || len(st.List()) != 0 {
+		t.Fatalf("rejected uploads were stored: used %d", st.Used())
+	}
+
+	// Files that fit one by one but not together: the second upload fails.
+	sixty := upload{"a.log", []byte(strings.Repeat("a\n", 60))}
+	if rec := do(t, h, uploadReq(t, sixty)); rec.Code != http.StatusCreated {
+		t.Fatalf("first: status %d: %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, h, uploadReq(t, sixty)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("second: status %d", rec.Code)
+	}
+	// Two such files in one request also fail, and store nothing.
+	st2h, st2 := newLimitedServer(1<<20, limit)
+	if rec := do(t, st2h, uploadReq(t, sixty, sixty)); rec.Code != http.StatusRequestEntityTooLarge || len(st2.List()) != 0 {
+		t.Fatalf("pair: status %d, stored %d", rec.Code, len(st2.List()))
+	}
+
+	// Deleting frees the budget.
+	files := st.List()
+	do(t, h, httptest.NewRequest("DELETE", "/api/files/"+files[0].ID, nil))
+	if st.Used() != 0 {
+		t.Fatalf("used after delete = %d", st.Used())
+	}
+	if rec := do(t, h, uploadReq(t, sixty)); rec.Code != http.StatusCreated {
+		t.Fatalf("after delete: status %d", rec.Code)
 	}
 }

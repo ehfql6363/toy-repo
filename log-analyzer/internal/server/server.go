@@ -26,7 +26,8 @@ import (
 
 // Config holds server settings.
 type Config struct {
-	MaxUploadBytes int64          // cap on one upload request body
+	MaxUploadBytes int64          // cap on one upload request body, as sent (compressed)
+	MaxDataBytes   int64          // cap on the estimated memory of all stored files; 0 means none
 	Loc            *time.Location // zone for timestamps without one, and for display
 	AllowedHosts   []string       // host names accepted besides localhost, 127.0.0.1 and ::1
 }
@@ -103,7 +104,8 @@ func New(cfg Config, st *store.Store, static fs.FS) http.Handler {
 
 // guard rejects requests that do not come from this machine's browser.
 //   - Host check: blocks DNS-rebinding pages from reading the API.
-//   - Origin check on writes: blocks other sites from posting to it.
+//   - Origin and Sec-Fetch-Site checks on writes: block other sites,
+//     including other ports on localhost, from posting to it.
 func (s *server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -117,6 +119,13 @@ func (s *server) guard(next http.Handler) http.Handler {
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// Browsers send Sec-Fetch-Site even where they leave Origin out.
+			// "same-site" is refused too: another port on localhost is the
+			// same site, but a different origin.
+			if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+				http.Error(w, "cross-origin request refused", http.StatusForbidden)
+				return
+			}
 			if o := r.Header.Get("Origin"); o != "" {
 				u, err := url.Parse(o)
 				if err != nil || !strings.EqualFold(u.Host, r.Host) {
@@ -196,7 +205,10 @@ func (s *server) uploadFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var added []*store.File
+	var (
+		added   []*store.File
+		pending int64 // cost of the files parsed so far in this request
+	)
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -212,13 +224,23 @@ func (s *server) uploadFiles(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		name = displayName(name)
-		f, err := s.parsePart(part, name)
+		budget := int64(-1) // no limit
+		if s.cfg.MaxDataBytes > 0 {
+			budget = s.cfg.MaxDataBytes - s.store.Used() - pending
+			if budget <= 0 {
+				part.Close()
+				s.uploadFailed(w, store.ErrMemoryLimit, name)
+				return
+			}
+		}
+		f, err := s.parsePart(part, name, budget)
 		part.Close()
 		if err != nil {
 			s.uploadFailed(w, err, name)
 			return
 		}
 		added = append(added, f)
+		pending += f.Cost()
 	}
 	if len(added) == 0 {
 		writeError(w, http.StatusBadRequest, "업로드된 파일이 없습니다")
@@ -226,16 +248,28 @@ func (s *server) uploadFiles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Store only once every file parsed, so a failed upload adds nothing.
+	// AddAll checks the limit again: another upload may have been stored
+	// while this one was parsing.
+	if err := s.store.AddAll(added, s.cfg.MaxDataBytes); err != nil {
+		s.uploadFailed(w, err, "")
+		return
+	}
 	out := make([]fileJSON, 0, len(added))
 	for _, f := range added {
-		s.store.Add(f)
 		out = append(out, s.fileJSON(f))
 	}
 	writeJSON(w, http.StatusCreated, out)
 }
 
-func (s *server) parsePart(part io.Reader, name string) (*store.File, error) {
-	counter := &countingReader{r: part}
+// errDataLimit is returned while reading a file that alone exceeds the budget.
+var errDataLimit = errors.New("data limit reached")
+
+// parsePart parses one uploaded file. budget caps its estimated memory
+// (decompressed bytes plus per-entry overhead); -1 means no cap. The byte
+// and entry caps are checked separately while parsing, so parsing stops
+// early, and the total is checked once at the end.
+func (s *server) parsePart(part io.Reader, name string, budget int64) (*store.File, error) {
+	counter := &countingReader{r: part, limit: -1}
 	var src io.Reader = counter
 	if strings.HasSuffix(strings.ToLower(name), ".gz") {
 		zr, err := gzip.NewReader(counter)
@@ -245,15 +279,29 @@ func (s *server) parsePart(part io.Reader, name string) (*store.File, error) {
 		defer zr.Close()
 		src = zr
 	}
-	sized := &countingReader{r: src}
-	entries, lines, err := parser.Parser{Loc: s.cfg.Loc}.Parse(sized)
+	sized := &countingReader{r: src, limit: budget}
+	p := parser.Parser{Loc: s.cfg.Loc}
+	if budget >= 0 {
+		p.MaxEntries = int(budget/store.EntryOverhead) + 1
+	}
+	entries, lines, err := p.Parse(sized)
 	if err != nil {
 		return nil, err
 	}
-	return store.NewFile(name, sized.n, lines, entries), nil
+	f := store.NewFile(name, sized.n, lines, entries)
+	if budget >= 0 && f.Cost() > budget {
+		return nil, store.ErrMemoryLimit
+	}
+	return f, nil
 }
 
 func (s *server) uploadFailed(w http.ResponseWriter, err error, name string) {
+	if errors.Is(err, errDataLimit) || errors.Is(err, parser.ErrTooManyEntries) || errors.Is(err, store.ErrMemoryLimit) {
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf(
+			"메모리 한도(%d MB)를 넘습니다. 압축을 푼 크기와 로그 줄 수로 계산합니다. 다른 파일을 지우거나 -max-memory-mb 옵션으로 늘리세요",
+			s.cfg.MaxDataBytes>>20))
+		return
+	}
 	var tooBig *http.MaxBytesError
 	if errors.As(err, &tooBig) {
 		writeError(w, http.StatusRequestEntityTooLarge,
@@ -284,14 +332,20 @@ func displayName(name string) string {
 	return name
 }
 
+// countingReader counts the bytes read. With limit >= 0 it fails with
+// errDataLimit once more than limit bytes have been read.
 type countingReader struct {
-	r io.Reader
-	n int64
+	r     io.Reader
+	n     int64
+	limit int64
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+	if c.limit >= 0 && c.n > c.limit {
+		return n, errDataLimit
+	}
 	return n, err
 }
 

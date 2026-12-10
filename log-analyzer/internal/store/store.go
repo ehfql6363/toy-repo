@@ -2,6 +2,7 @@
 package store
 
 import (
+	"errors"
 	"strconv"
 	"sync"
 	"time"
@@ -9,6 +10,14 @@ import (
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/parser"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/search"
 )
+
+// EntryOverhead is the estimated memory one parsed entry takes besides its
+// text: the Entry struct, string headers and slice growth. Measured: 20
+// million two-byte lines took about 7.5 GB, or about 375 bytes per entry.
+const EntryOverhead = 384
+
+// ErrMemoryLimit is returned by AddAll when the files do not fit.
+var ErrMemoryLimit = errors.New("memory limit reached")
 
 // File is one uploaded log file. Treat it as read-only once added.
 type File struct {
@@ -47,25 +56,53 @@ func NewFile(name string, size int64, lines int, entries []parser.Entry) *File {
 	return f
 }
 
+// Cost estimates the memory f takes.
+func (f *File) Cost() int64 { return f.Size + int64(len(f.Entries))*EntryOverhead }
+
 // Store is safe for concurrent use.
 type Store struct {
 	mu      sync.RWMutex
 	files   []*File
 	seq     int
 	version uint64 // changes on every Add and Delete
+	used    int64  // sum of the files' Cost
 }
 
 // New returns an empty store.
 func New() *Store { return &Store{} }
 
-// Add assigns f an ID and stores it.
+// Add assigns f an ID and stores it, without a memory limit.
 func (s *Store) Add(f *File) {
+	_ = s.AddAll([]*File{f}, 0)
+}
+
+// AddAll stores every file, or none of them when their cost would take the
+// store's total past limit bytes. A limit of 0 means no limit.
+func (s *Store) AddAll(files []*File, limit int64) error {
+	var cost int64
+	for _, f := range files {
+		cost += f.Cost()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.seq++
+	if limit > 0 && s.used+cost > limit {
+		return ErrMemoryLimit
+	}
+	for _, f := range files {
+		s.seq++
+		f.ID = strconv.Itoa(s.seq)
+		s.files = append(s.files, f)
+	}
+	s.used += cost
 	s.version++
-	f.ID = strconv.Itoa(s.seq)
-	s.files = append(s.files, f)
+	return nil
+}
+
+// Used returns the estimated memory of the stored files.
+func (s *Store) Used() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.used
 }
 
 // List returns the files in upload order.
@@ -82,6 +119,7 @@ func (s *Store) Delete(id string) bool {
 	for i, f := range s.files {
 		if f.ID == id {
 			s.files = append(s.files[:i:i], s.files[i+1:]...)
+			s.used -= f.Cost()
 			s.version++
 			return true
 		}

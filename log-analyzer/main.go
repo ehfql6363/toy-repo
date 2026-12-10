@@ -22,7 +22,8 @@ var webFiles embed.FS
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address; keep a loopback address unless others must reach it")
-	maxUploadMB := flag.Int64("max-upload-mb", 1024, "largest upload request, in MB")
+	maxUploadMB := flag.Int64("max-upload-mb", 1024, "largest upload request as sent (compressed), in MB")
+	maxMemoryMB := flag.Int64("max-memory-mb", 2048, "estimated memory for all loaded logs, in MB; 0 means no limit")
 	allowHosts := flag.String("allow-host", "", "extra comma-separated host names to accept in the Host header")
 	tz := flag.String("tz", "", "IANA time zone for timestamps without a zone, e.g. Asia/Seoul (default: system zone)")
 	flag.Parse()
@@ -54,6 +55,7 @@ func main() {
 	}
 	handler := server.New(server.Config{
 		MaxUploadBytes: *maxUploadMB << 20,
+		MaxDataBytes:   *maxMemoryMB << 20,
 		Loc:            loc,
 		AllowedHosts:   hosts,
 	}, store.New(), static)

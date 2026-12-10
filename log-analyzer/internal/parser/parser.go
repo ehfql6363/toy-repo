@@ -10,6 +10,7 @@ package parser
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -57,8 +58,12 @@ type Entry struct {
 
 // Parser parses log text. Timestamps without a zone are read in Loc.
 type Parser struct {
-	Loc *time.Location
+	Loc        *time.Location
+	MaxEntries int // stop with ErrTooManyEntries past this many entries; 0 means no limit
 }
+
+// ErrTooManyEntries is returned when a file has more than MaxEntries entries.
+var ErrTooManyEntries = errors.New("too many log entries")
 
 // Parse reads r to the end. It returns the entries and the number of lines read.
 func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
@@ -101,6 +106,9 @@ func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
 			}
 		}
 		flush()
+		if p.MaxEntries > 0 && len(entries) >= p.MaxEntries {
+			return entries, lineNo, ErrTooManyEntries
+		}
 		inTrace = isTracebackStart(line)
 
 		e := parseLine(line, loc)

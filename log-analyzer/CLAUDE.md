@@ -7,6 +7,7 @@ A web log analyzer that runs on localhost. It must work inside an air-gapped net
 - **Go standard library only.** Add no third-party module: the binary must build and run offline.
 - **Single binary.** The web UI lives in `web/` and is embedded with `embed`. Add no runtime file dependency.
 - **Bind to localhost by default** (`127.0.0.1:8080`). Keep the Host/Origin checks in `internal/server`.
+- **Every upload counts against the memory budget** (`-max-memory-mb`): decompressed bytes plus `store.EntryOverhead` per entry, checked while parsing and again when storing. A new way to load data must go through the same check.
 - **AI features are optional** (planned: Ollama over localhost HTTP). Every non-AI feature must work when no model is running.
 
 ## Layout
