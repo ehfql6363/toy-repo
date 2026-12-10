@@ -94,15 +94,12 @@ func TestRun(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := Run(sources(t), tt.q, 0, -1)
+			res, err := Run(sources(t), tt.q)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got := keys(res.Hits); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("hits = %v, want %v", got, tt.want)
-			}
-			if res.Total != len(tt.want) {
-				t.Errorf("total = %d, want %d", res.Total, len(tt.want))
 			}
 			if tt.counts != nil && !reflect.DeepEqual(res.LevelCounts, tt.counts) {
 				t.Errorf("counts = %v, want %v", res.LevelCounts, tt.counts)
@@ -113,7 +110,7 @@ func TestRun(t *testing.T) {
 
 func TestRunRanges(t *testing.T) {
 	src := parse(t, "a", "2026-12-10 06:00:00 ERROR Db db DB\n")
-	res, err := Run([]Source{src}, Query{Text: "db"}, 0, -1)
+	res, err := Run([]Source{src}, Query{Text: "db"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,25 +131,34 @@ func TestRunPaging(t *testing.T) {
 		{100, 10, nil},
 		{-3, 1, []string{"a:1"}},
 	}
+	res, err := Run(sources(t), Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range tests {
-		res, err := Run(sources(t), Query{}, tt.offset, tt.limit)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := keys(res.Hits); !reflect.DeepEqual(got, tt.want) {
+		if got := keys(res.Page(tt.offset, tt.limit)); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("offset %d limit %d: hits = %v, want %v", tt.offset, tt.limit, got, tt.want)
-		}
-		if res.Total != 7 {
-			t.Errorf("total = %d, want 7", res.Total)
 		}
 	}
 }
 
 func TestRunBadPattern(t *testing.T) {
-	if _, err := Run(nil, Query{Text: "(", Regex: true}, 0, 10); err == nil {
+	if _, err := Run(nil, Query{Text: "(", Regex: true}); err == nil {
 		t.Error("want error for invalid regex")
 	}
-	if _, err := Run(nil, Query{Text: strings.Repeat("a", MaxPatternLen+1)}, 0, 10); err != ErrPatternTooLong {
+	if _, err := Run(nil, Query{Text: strings.Repeat("a", MaxPatternLen+1)}); err != ErrPatternTooLong {
 		t.Errorf("err = %v, want ErrPatternTooLong", err)
+	}
+}
+
+func TestUntimedFileSortsLast(t *testing.T) {
+	plain := parse(t, "p", "no time 1\nno time 2\n")
+	timed := parse(t, "t", "banner\n2026-12-10 06:00:00 INFO x\n")
+	res, err := Run([]Source{plain, timed}, Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := keys(res.Hits), []string{"t:1", "t:2", "p:1", "p:2"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("hits = %v, want %v", got, want)
 	}
 }

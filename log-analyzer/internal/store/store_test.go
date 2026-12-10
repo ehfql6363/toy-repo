@@ -34,15 +34,20 @@ func TestStore(t *testing.T) {
 		t.Fatalf("IDs not unique: %q %q %q", a.ID, b.ID, c.ID)
 	}
 
-	if got := names(s.Sources(nil)); got != "a,b,c" {
+	all, v1 := s.Sources(nil)
+	if got := names(all); got != "a,b,c" {
 		t.Errorf("all sources = %s", got)
 	}
-	if got := names(s.Sources([]string{c.ID, a.ID, "nope"})); got != "a,c" {
+	sel, _ := s.Sources([]string{c.ID, a.ID, "nope"})
+	if got := names(sel); got != "a,c" {
 		t.Errorf("selected sources = %s, want upload order a,c", got)
 	}
 
 	if !s.Delete(b.ID) || s.Delete(b.ID) {
 		t.Error("delete should succeed once")
+	}
+	if _, v2 := s.Sources(nil); v2 == v1 {
+		t.Error("version did not change after delete")
 	}
 	if got := len(s.List()); got != 2 {
 		t.Errorf("len after delete = %d", got)

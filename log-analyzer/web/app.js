@@ -170,12 +170,18 @@ function buildQuery() {
     // Empty lists mean "all" to the server.
     files: state.excluded.size ? included : [],
     levels: checked.length === LEVELS.length ? [] : checked,
-    from: $('#from').value,
-    to: $('#to').value,
+    from: withSeconds($('#from').value),
+    to: withSeconds($('#to').value),
     text: $('#text').value,
     regex: $('#regex').checked,
     caseSensitive: $('#case').checked,
   };
+}
+
+// Browsers drop ":00" seconds from datetime-local values ("06:10" for
+// 06:10:00). Put them back so the server does not read a whole minute.
+function withSeconds(v) {
+  return /T\d\d:\d\d$/.test(v) ? `${v}:00` : v;
 }
 
 async function runSearch(append = false) {
@@ -223,6 +229,7 @@ async function runSearch(append = false) {
 function showEmpty(message) {
   state.seq++;
   state.query = null;
+  for (const l of LEVELS) $(`#count-${l}`).textContent = '';
   setStatus($('#summary'), message, true);
   $('#results tbody').replaceChildren();
   $('#more').hidden = true;

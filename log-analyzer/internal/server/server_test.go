@@ -251,3 +251,29 @@ func TestUTF16Ranges(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+func TestSearchCacheFollowsStore(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	total := func() int {
+		var res searchResponse
+		json.Unmarshal(do(t, h, searchReq(`{"text":"x"}`)).Body.Bytes(), &res)
+		return res.Total
+	}
+	do(t, h, uploadReq(t, upload{"a.log", []byte("x1\nx2\n")}))
+	if got := total(); got != 2 {
+		t.Fatalf("total = %d, want 2", got)
+	}
+	if got := total(); got != 2 { // served from the cache
+		t.Fatalf("cached total = %d, want 2", got)
+	}
+	rec := do(t, h, uploadReq(t, upload{"b.log", []byte("x3\n")}))
+	var files []fileJSON
+	json.Unmarshal(rec.Body.Bytes(), &files)
+	if got := total(); got != 3 {
+		t.Fatalf("total after upload = %d, want 3", got)
+	}
+	do(t, h, httptest.NewRequest("DELETE", "/api/files/"+files[0].ID, nil))
+	if got := total(); got != 2 {
+		t.Fatalf("total after delete = %d, want 2", got)
+	}
+}

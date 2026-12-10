@@ -70,6 +70,22 @@ func TestParseLine(t *testing.T) {
 			time: time.UnixMilli(1796883038000), level: LevelError, format: FormatJSON, msg: "failed",
 		},
 		{
+			name: "json epoch seconds with fraction", line: `{"ts":1796883038.25,"msg":"s"}`,
+			time: time.Unix(1796883038, 25e7), format: FormatJSON, msg: "s",
+		},
+		{
+			name: "json epoch microseconds", line: `{"ts":1796883038000000,"msg":"us"}`,
+			time: time.UnixMicro(1796883038000000), format: FormatJSON, msg: "us",
+		},
+		{
+			name: "json epoch nanoseconds", line: `{"ts":1796883038000000000,"msg":"ns"}`,
+			time: time.Unix(0, 1796883038000000000), format: FormatJSON, msg: "ns",
+		},
+		{
+			name: "json epoch out of range is ignored", line: `{"ts":1e20,"msg":"big"}`,
+			format: FormatJSON, msg: "big ts=100000000000000000000",
+		},
+		{
 			name: "json without msg keeps raw line", line: `{"severity":"ERROR","event":"x"}`,
 			level: LevelError, format: FormatJSON, msg: `{"severity":"ERROR","event":"x"}`,
 		},
@@ -152,6 +168,40 @@ func TestParseMultiline(t *testing.T) {
 	}
 	if !entries[3].SortKey.Equal(entries[2].Time) {
 		t.Errorf("entry 3 sortkey = %v, want %v", entries[3].SortKey, entries[2].Time)
+	}
+}
+
+func TestParseJavaFrameVersusProse(t *testing.T) {
+	input := "2026-12-10 06:10:38 ERROR x\n" +
+		"at com.example.A.run(A.java:10)\n" +
+		"at least one worker failed\n"
+	entries, _, err := Parser{Loc: kst}.Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 || entries[1].Message != "at least one worker failed" {
+		t.Fatalf("entries = %+v", entries)
+	}
+}
+
+func TestParseBackfillsLeadingSortKeys(t *testing.T) {
+	input := "banner\nstarting\n2026-12-10 06:10:38 INFO up\nplain\n"
+	entries, _, err := Parser{Loc: kst}.Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2026, 12, 10, 6, 10, 38, 0, kst)
+	for i, e := range entries {
+		if !e.SortKey.Equal(first) {
+			t.Errorf("entry %d sortkey = %v, want %v", i, e.SortKey, first)
+		}
+	}
+
+	entries, _, _ = Parser{Loc: kst}.Parse(strings.NewReader("a\nb\n"))
+	for i, e := range entries {
+		if !e.SortKey.IsZero() {
+			t.Errorf("untimed file: entry %d sortkey = %v, want zero", i, e.SortKey)
+		}
 	}
 }
 

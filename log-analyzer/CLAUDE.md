@@ -25,7 +25,10 @@ web/                 static UI (vanilla HTML/CSS/JS, no build step)
 ```bash
 go test ./...                                   # all tests
 go test -run=^$ -fuzz=FuzzParse -fuzztime=30s ./internal/parser
-go test -run=^$ -bench=. ./internal/parser
+go test -run=^$ -fuzz=FuzzScanAppStamp -fuzztime=30s ./internal/parser   # scanner vs reference regex
+go test -run=^$ -fuzz=FuzzScanAccess -fuzztime=30s ./internal/parser
+go test -run=^$ -fuzz=FuzzLiteralMatchers -fuzztime=30s ./internal/search
+go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .
 ```
@@ -34,5 +37,7 @@ go build -o log-analyzer .
 
 - Parsing streams line by line; never read a whole file into memory just to split it.
 - Parser tests are table-driven: one sample log line per row.
+- No regex on the per-line hot path. Line formats are matched by the hand-written scanners in `internal/parser/scan.go`; plain-text search uses the literal matchers in `internal/search/match.go`. Regexes are used only when the user ticks "정규식".
+- Each scanner or literal matcher has a reference regex in its `_test.go` file and a fuzz test that compares the two. When you change one, change its reference and run the fuzz test.
 - In the UI, put log text into the DOM with `textContent` only, never `innerHTML`: log lines are untrusted input.
 - UI text is Korean.

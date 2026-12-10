@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +41,45 @@ type server struct {
 	cfg   Config
 	store *store.Store
 	hosts map[string]bool
+	cache searchCache
+}
+
+// searchCache keeps the last query's full result, so paging through it
+// ("더 보기") does not filter and sort every entry again.
+type searchCache struct {
+	mu  sync.Mutex
+	key string
+	res search.Result
+}
+
+// run returns the result for q over the files ids, from the cache when the
+// query and the store are unchanged. Searches run one at a time.
+func (c *searchCache) run(st *store.Store, ids []string, q search.Query) (search.Result, error) {
+	sources, version := st.Sources(ids)
+	key, err := cacheKey(version, ids, q)
+	if err != nil {
+		return search.Result{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key == c.key {
+		return c.res, nil
+	}
+	res, err := search.Run(sources, q)
+	if err != nil {
+		return search.Result{}, err
+	}
+	c.key, c.res = key, res
+	return res, nil
+}
+
+func cacheKey(version uint64, ids []string, q search.Query) (string, error) {
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	levels := slices.Clone(q.Levels)
+	slices.Sort(levels)
+	b, err := json.Marshal([]any{version, ids, levels, q.From.UnixNano(), q.To.UnixNano(), q.Text, q.Regex, q.CaseSensitive})
+	return string(b), err
 }
 
 // New returns the handler for the API and the static UI in static.
@@ -328,14 +369,15 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		limit = maxLimit
 	}
 
-	res, err := search.Run(s.store.Sources(req.Files), q, req.Offset, limit)
+	res, err := s.cache.run(s.store, req.Files, q)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "검색어 오류: "+err.Error())
 		return
 	}
 
-	out := searchResponse{Total: res.Total, Offset: max(req.Offset, 0), Hits: make([]hitJSON, 0, len(res.Hits)), LevelCounts: levelCountsJSON(res.LevelCounts)}
-	for _, h := range res.Hits {
+	page := res.Page(req.Offset, limit)
+	out := searchResponse{Total: len(res.Hits), Offset: max(req.Offset, 0), Hits: make([]hitJSON, 0, len(page)), LevelCounts: levelCountsJSON(res.LevelCounts)}
+	for _, h := range page {
 		out.Hits = append(out.Hits, hitJSON{
 			FileID: h.SourceID, File: h.SourceName, Line: h.Entry.Line,
 			Time: s.formatTime(h.Entry.Time), Level: levelName(h.Entry.Level),

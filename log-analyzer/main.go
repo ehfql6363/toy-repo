@@ -46,12 +46,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("-addr: %v", err)
 	}
-	if ip := net.ParseIP(host); host != "" && host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		fmt.Fprintf(os.Stderr, "경고: %s 에서 수신합니다. 같은 네트워크의 다른 PC에서도 접속할 수 있습니다.\n", host)
-		if ip == nil || !ip.IsUnspecified() {
-			hosts = append(hosts, host)
-		}
-	}
+	hosts = append(hosts, exposedHosts(host)...)
 
 	static, err := fs.Sub(webFiles, "web")
 	if err != nil {
@@ -74,4 +69,36 @@ func main() {
 	}
 	fmt.Printf("로그 분석기: http://%s/ (중지: Ctrl+C)\n", net.JoinHostPort(shown, port))
 	log.Fatal(srv.ListenAndServe())
+}
+
+// exposedHosts returns the host names to accept besides localhost when the
+// server listens on host, and warns when other PCs can reach it.
+//   - loopback: nothing extra.
+//   - a specific address or name: that address or name.
+//   - all interfaces (empty, 0.0.0.0 or ::): every address of this PC.
+//     Other PCs that use a host name instead need -allow-host.
+func exposedHosts(host string) []string {
+	ip := net.ParseIP(host)
+	if host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		return nil
+	}
+	if host != "" && (ip == nil || !ip.IsUnspecified()) {
+		fmt.Fprintf(os.Stderr, "경고: %s 에서 수신합니다. 같은 네트워크의 다른 PC에서도 접속할 수 있습니다.\n", host)
+		return []string{host}
+	}
+
+	var out []string
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "경고: 이 PC의 IP 주소를 읽지 못했습니다 (%v). 다른 PC에서 접속하려면 -allow-host 로 주소를 지정하세요.\n", err)
+		return nil
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && !n.IP.IsLoopback() {
+			out = append(out, n.IP.String())
+		}
+	}
+	fmt.Fprintf(os.Stderr, "경고: 모든 네트워크에서 수신합니다. 다른 PC에서 이 주소로 접속할 수 있습니다: %s\n", strings.Join(out, ", "))
+	fmt.Fprintln(os.Stderr, "      PC 이름으로 접속하려면 -allow-host 로 그 이름을 추가하세요.")
+	return out
 }

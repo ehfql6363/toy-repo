@@ -13,9 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -51,7 +49,7 @@ const MaxLineBytes = 16 << 20
 type Entry struct {
 	Line    int       // 1-based number of the record's first line
 	Time    time.Time // zero when the record has no timestamp
-	SortKey time.Time // Time, or else the last timestamp seen above it in the same file
+	SortKey time.Time // Time, else the nearest timestamp above it in the file, else the first one below it; zero if the file has none
 	Level   Level
 	Format  string
 	Message string // text shown and searched; continuation lines joined by "\n"
@@ -109,6 +107,7 @@ func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
 		entries = append(entries, e)
 	}
 	flush()
+	backfillSortKeys(entries)
 	if err := sc.Err(); err != nil {
 		if err == bufio.ErrTooLong {
 			return entries, lineNo, fmt.Errorf("line %d is longer than %d bytes", lineNo+1, MaxLineBytes)
@@ -118,13 +117,51 @@ func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
 	return entries, lineNo, nil
 }
 
-// isContinuation reports whether line belongs to the entry above it.
+// backfillSortKeys gives the entries above a file's first timestamp that
+// timestamp as their sort key, so a banner line stays next to its file's
+// first records instead of sorting before every other file.
+func backfillSortKeys(entries []Entry) {
+	for i, e := range entries {
+		if e.Time.IsZero() {
+			continue
+		}
+		for j := 0; j < i; j++ {
+			entries[j].SortKey = e.Time
+		}
+		return
+	}
+}
+
+// isContinuation reports whether line belongs to the entry above it:
+// an indented line, a "Caused by:" line, or a Java stack frame.
 func isContinuation(line string) bool {
 	switch line[0] {
 	case ' ', '\t':
 		return true
 	}
-	return strings.HasPrefix(line, "Caused by:") || strings.HasPrefix(line, "at ")
+	return strings.HasPrefix(line, "Caused by:") || isJavaFrame(line)
+}
+
+// isJavaFrame reports whether line looks like "at pkg.Class.method(File.java:10)".
+// Requiring the name and "(" keeps prose such as "at least one failed" apart.
+func isJavaFrame(line string) bool {
+	rest, ok := strings.CutPrefix(line, "at ")
+	if !ok {
+		return false
+	}
+	i := 0
+	for i < len(rest) {
+		c := rest[i]
+		if c == '(' {
+			return i > 0 && strings.Contains(rest[:i], ".")
+		}
+		if !(c == '.' || c == '$' || c == '_' || c == '/' || c == '<' || c == '>' ||
+			isDigit(c) || (c|0x20 >= 'a' && c|0x20 <= 'z') || c >= 0x80) {
+			return false
+		}
+		i++
+	}
+	return false
 }
 
 func parseLine(line string, loc *time.Location) Entry {
@@ -133,72 +170,47 @@ func parseLine(line string, loc *time.Location) Entry {
 			return e
 		}
 	}
-	// Cheap first-byte checks keep most lines away from the regexes.
-	if c := line[0]; c == '[' || (c >= '0' && c <= '9') {
-		if e, ok := parseApp(line, loc); ok {
-			return e
-		}
+	if e, ok := parseApp(line, loc); ok {
+		return e
 	}
-	if line[0] != '[' && strings.Contains(line, " [") {
-		if e, ok := parseAccess(line); ok {
-			return e
-		}
+	if e, ok := parseAccess(line); ok {
+		return e
 	}
 	return Entry{Format: FormatPlain, Level: levelFromTokens(line), Message: line}
 }
 
-// appRe matches "2026-12-10 06:10:38", "2026-12-10T06:10:38.123Z",
-// "2026-12-10 06:10:38,123 +0900" and similar at the start of a line,
-// optionally inside square brackets.
-var appRe = regexp.MustCompile(`^\[?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})([.,]\d{1,9})?\s?(Z|[+-]\d{2}:?\d{2})?\]?(?:\s+|$)`)
-
+// parseApp handles lines that start with an ISO-like timestamp, such as
+// "2026-12-10 06:10:38", "2026-12-10T06:10:38.123Z" or
+// "[2026-12-10 06:10:38,123 +0900]".
 func parseApp(line string, loc *time.Location) (Entry, bool) {
-	m := appRe.FindStringSubmatch(line)
-	if m == nil {
-		return Entry{}, false
-	}
-	t, ok := buildTime(m[1], m[2], m[3], m[4], loc)
+	st, n, ok := scanAppStamp(line)
 	if !ok {
 		return Entry{}, false
 	}
-	rest := line[len(m[0]):]
+	t, ok := buildTime(st, loc)
+	if !ok {
+		return Entry{}, false
+	}
+	rest := line[n:]
 	return Entry{Time: t, Level: levelFromTokens(rest), Format: FormatApp, Message: rest}, true
 }
 
-func buildTime(date, clock, frac, zone string, loc *time.Location) (time.Time, bool) {
-	s := date + "T" + clock
-	if frac != "" {
-		s += "." + frac[1:]
-	}
-	if zone == "" {
-		t, err := time.ParseInLocation("2006-01-02T15:04:05", s, loc)
-		return t, err == nil
-	}
-	if zone != "Z" && len(zone) == 5 { // +0900 -> +09:00
-		zone = zone[:3] + ":" + zone[3:]
-	}
-	t, err := time.Parse("2006-01-02T15:04:05Z07:00", s+zone)
-	return t, err == nil
-}
-
-// accessRe matches the Nginx/Apache common and combined log formats.
-var accessRe = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)`)
-
+// parseAccess handles the Nginx/Apache common and combined log formats.
+// The level comes from the status: 5xx is ERROR, 4xx is WARN, else INFO.
 func parseAccess(line string) (Entry, bool) {
-	m := accessRe.FindStringSubmatch(line)
-	if m == nil {
+	f, ok := scanAccess(line)
+	if !ok {
 		return Entry{}, false
 	}
-	t, err := time.Parse("02/Jan/2006:15:04:05 -0700", m[2])
-	if err != nil {
+	t, ok := parseAccessTime(f.stamp)
+	if !ok {
 		return Entry{}, false
 	}
-	status, _ := strconv.Atoi(m[4])
 	level := LevelInfo
 	switch {
-	case status >= 500:
+	case f.status >= 500:
 		level = LevelError
-	case status >= 400:
+	case f.status >= 400:
 		level = LevelWarn
 	}
 	return Entry{Time: t, Level: level, Format: FormatAccess, Message: line}, true
@@ -275,16 +287,23 @@ func pick(obj map[string]any, keys []string) (string, any) {
 func jsonTime(v any, loc *time.Location) (time.Time, bool) {
 	switch x := v.(type) {
 	case string:
-		if m := appRe.FindStringSubmatch(x); m != nil && len(m[0]) == len(strings.TrimSpace(x)) {
-			return buildTime(m[1], m[2], m[3], m[4], loc)
+		if st, n, ok := scanAppStamp(x); ok && n == len(strings.TrimSpace(x)) {
+			return buildTime(st, loc)
 		}
 		t, err := time.Parse(time.RFC3339Nano, x)
 		return t, err == nil
 	case float64:
-		if x <= 0 || math.IsInf(x, 0) || math.IsNaN(x) {
+		// Epoch numbers: the unit is guessed from the size. Seconds stop at
+		// 1e11 (year 5138), so larger values are ms, then µs, then ns.
+		if x <= 0 || x >= 1e19 || math.IsNaN(x) {
 			return time.Time{}, false
 		}
-		if x > 1e12 { // milliseconds
+		switch {
+		case x >= 1e17:
+			return time.Unix(0, int64(x)).In(loc), true
+		case x >= 1e14:
+			return time.UnixMicro(int64(x)).In(loc), true
+		case x >= 1e11:
 			return time.UnixMilli(int64(x)).In(loc), true
 		}
 		sec, frac := math.Modf(x)
