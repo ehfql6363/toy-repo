@@ -1,0 +1,412 @@
+// Package server serves the HTTP API and the embedded web UI.
+package server
+
+import (
+	"compress/gzip"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/parser"
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/search"
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
+)
+
+// Config holds server settings.
+type Config struct {
+	MaxUploadBytes int64          // cap on one upload request body
+	Loc            *time.Location // zone for timestamps without one, and for display
+	AllowedHosts   []string       // host names accepted besides localhost, 127.0.0.1 and ::1
+}
+
+const (
+	defaultLimit = 500
+	maxLimit     = 5000
+	timeLayout   = "2006-01-02 15:04:05.000"
+)
+
+type server struct {
+	cfg   Config
+	store *store.Store
+	hosts map[string]bool
+}
+
+// New returns the handler for the API and the static UI in static.
+func New(cfg Config, st *store.Store, static fs.FS) http.Handler {
+	if cfg.Loc == nil {
+		cfg.Loc = time.Local
+	}
+	s := &server{cfg: cfg, store: st, hosts: map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}}
+	for _, h := range cfg.AllowedHosts {
+		s.hosts[strings.ToLower(h)] = true
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/files", s.listFiles)
+	mux.HandleFunc("POST /api/files", s.uploadFiles)
+	mux.HandleFunc("DELETE /api/files/{id}", s.deleteFile)
+	mux.HandleFunc("POST /api/search", s.search)
+	mux.Handle("GET /", http.FileServerFS(static))
+	return s.guard(mux)
+}
+
+// guard rejects requests that do not come from this machine's browser.
+//   - Host check: blocks DNS-rebinding pages from reading the API.
+//   - Origin check on writes: blocks other sites from posting to it.
+func (s *server) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+
+		if !s.hosts[hostOnly(r.Host)] {
+			http.Error(w, "host not allowed", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if o := r.Header.Get("Origin"); o != "" {
+				u, err := url.Parse(o)
+				if err != nil || !strings.EqualFold(u.Host, r.Host) {
+					http.Error(w, "cross-origin request refused", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hostOnly(hostport string) string {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = hostport
+	}
+	return strings.ToLower(strings.Trim(host, "[]"))
+}
+
+type fileJSON struct {
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Size        int64          `json:"size"`
+	Lines       int            `json:"lines"`
+	Entries     int            `json:"entries"`
+	First       string         `json:"first"`
+	Last        string         `json:"last"`
+	LevelCounts map[string]int `json:"levelCounts"`
+}
+
+func (s *server) fileJSON(f *store.File) fileJSON {
+	return fileJSON{
+		ID: f.ID, Name: f.Name, Size: f.Size, Lines: f.Lines, Entries: len(f.Entries),
+		First: s.formatTime(f.First), Last: s.formatTime(f.Last),
+		LevelCounts: levelCountsJSON(f.LevelCounts),
+	}
+}
+
+func (s *server) formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.In(s.cfg.Loc).Format(timeLayout)
+}
+
+func levelCountsJSON(m map[parser.Level]int) map[string]int {
+	out := make(map[string]int, len(m))
+	for l, n := range m {
+		out[levelName(l)] = n
+	}
+	return out
+}
+
+func levelName(l parser.Level) string {
+	if l == parser.LevelUnknown {
+		return "UNKNOWN"
+	}
+	return string(l)
+}
+
+func (s *server) listFiles(w http.ResponseWriter, r *http.Request) {
+	out := []fileJSON{}
+	for _, f := range s.store.List() {
+		out = append(out, s.fileJSON(f))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// uploadFiles streams each multipart file straight into the parser,
+// without writing it to disk. Files ending in .gz are decompressed.
+func (s *server) uploadFiles(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes)
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "multipart/form-data 요청이 아닙니다")
+		return
+	}
+
+	var added []*store.File
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			s.uploadFailed(w, err, "")
+			return
+		}
+		name := part.FileName()
+		if name == "" {
+			part.Close()
+			continue
+		}
+		name = displayName(name)
+		f, err := s.parsePart(part, name)
+		part.Close()
+		if err != nil {
+			s.uploadFailed(w, err, name)
+			return
+		}
+		added = append(added, f)
+	}
+	if len(added) == 0 {
+		writeError(w, http.StatusBadRequest, "업로드된 파일이 없습니다")
+		return
+	}
+
+	// Store only once every file parsed, so a failed upload adds nothing.
+	out := make([]fileJSON, 0, len(added))
+	for _, f := range added {
+		s.store.Add(f)
+		out = append(out, s.fileJSON(f))
+	}
+	writeJSON(w, http.StatusCreated, out)
+}
+
+func (s *server) parsePart(part io.Reader, name string) (*store.File, error) {
+	counter := &countingReader{r: part}
+	var src io.Reader = counter
+	if strings.HasSuffix(strings.ToLower(name), ".gz") {
+		zr, err := gzip.NewReader(counter)
+		if err != nil {
+			return nil, fmt.Errorf("gzip 파일을 열 수 없습니다: %w", err)
+		}
+		defer zr.Close()
+		src = zr
+	}
+	sized := &countingReader{r: src}
+	entries, lines, err := parser.Parser{Loc: s.cfg.Loc}.Parse(sized)
+	if err != nil {
+		return nil, err
+	}
+	return store.NewFile(name, sized.n, lines, entries), nil
+}
+
+func (s *server) uploadFailed(w http.ResponseWriter, err error, name string) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("업로드 용량 제한(%d MB)을 넘었습니다. -max-upload-mb 옵션으로 늘릴 수 있습니다", s.cfg.MaxUploadBytes>>20))
+		return
+	}
+	msg := err.Error()
+	if name != "" {
+		msg = name + ": " + msg
+	}
+	writeError(w, http.StatusBadRequest, msg)
+}
+
+// displayName keeps only the base name of a client-supplied file name.
+// It is used as a label only, never as a path.
+func displayName(name string) string {
+	name = strings.ReplaceAll(name, `\`, "/")
+	name = path.Base(name)
+	if !utf8.ValidString(name) {
+		name = strings.ToValidUTF8(name, "?")
+	}
+	if len(name) > 255 {
+		name = name[:255]
+		for !utf8.ValidString(name) {
+			name = name[:len(name)-1]
+		}
+	}
+	return name
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (s *server) deleteFile(w http.ResponseWriter, r *http.Request) {
+	if !s.store.Delete(r.PathValue("id")) {
+		writeError(w, http.StatusNotFound, "파일을 찾을 수 없습니다")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type searchRequest struct {
+	Files         []string `json:"files"`
+	Levels        []string `json:"levels"`
+	From          string   `json:"from"`
+	To            string   `json:"to"`
+	Text          string   `json:"text"`
+	Regex         bool     `json:"regex"`
+	CaseSensitive bool     `json:"caseSensitive"`
+	Offset        int      `json:"offset"`
+	Limit         int      `json:"limit"`
+}
+
+type hitJSON struct {
+	FileID     string   `json:"fileId"`
+	File       string   `json:"file"`
+	Line       int      `json:"line"`
+	Time       string   `json:"time"`
+	Level      string   `json:"level"`
+	Message    string   `json:"message"`
+	Highlights [][2]int `json:"highlights"` // UTF-16 offsets, for JavaScript strings
+}
+
+type searchResponse struct {
+	Total       int            `json:"total"`
+	Offset      int            `json:"offset"`
+	Hits        []hitJSON      `json:"hits"`
+	LevelCounts map[string]int `json:"levelCounts"`
+}
+
+func (s *server) search(w http.ResponseWriter, r *http.Request) {
+	// Requiring JSON also means a cross-site form cannot send this request.
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "Content-Type은 application/json이어야 합니다")
+		return
+	}
+	var req searchRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "요청 형식이 잘못되었습니다: "+err.Error())
+		return
+	}
+
+	q := search.Query{Text: req.Text, Regex: req.Regex, CaseSensitive: req.CaseSensitive}
+	for _, l := range req.Levels {
+		if strings.EqualFold(l, "UNKNOWN") {
+			q.Levels = append(q.Levels, parser.LevelUnknown)
+		} else {
+			q.Levels = append(q.Levels, parser.Level(strings.ToUpper(l)))
+		}
+	}
+	var err error
+	if q.From, err = s.parseInputTime(req.From, false); err != nil {
+		writeError(w, http.StatusBadRequest, "시작 시각 형식이 잘못되었습니다")
+		return
+	}
+	if q.To, err = s.parseInputTime(req.To, true); err != nil {
+		writeError(w, http.StatusBadRequest, "종료 시각 형식이 잘못되었습니다")
+		return
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+
+	res, err := search.Run(s.store.Sources(req.Files), q, req.Offset, limit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "검색어 오류: "+err.Error())
+		return
+	}
+
+	out := searchResponse{Total: res.Total, Offset: max(req.Offset, 0), Hits: make([]hitJSON, 0, len(res.Hits)), LevelCounts: levelCountsJSON(res.LevelCounts)}
+	for _, h := range res.Hits {
+		out.Hits = append(out.Hits, hitJSON{
+			FileID: h.SourceID, File: h.SourceName, Line: h.Entry.Line,
+			Time: s.formatTime(h.Entry.Time), Level: levelName(h.Entry.Level),
+			Message: h.Entry.Message, Highlights: utf16Ranges(h.Entry.Message, h.Ranges),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// parseInputTime reads a time from an HTML datetime-local input, in the
+// configured zone. For the end bound, a time given to the minute or second
+// covers that whole minute or second, so "to 06:10" includes 06:10:30.
+func (s *server) parseInputTime(v string, end bool) (time.Time, error) {
+	if v == "" {
+		return time.Time{}, nil
+	}
+	v = strings.Replace(v, " ", "T", 1)
+	// The seconds layout also accepts a fractional second; with one, the
+	// time is exact and is not widened.
+	layouts := []struct {
+		layout string
+		span   time.Duration
+	}{
+		{"2006-01-02T15:04:05", time.Second},
+		{"2006-01-02T15:04", time.Minute},
+	}
+	for _, l := range layouts {
+		t, err := time.ParseInLocation(l.layout, v, s.cfg.Loc)
+		if err != nil {
+			continue
+		}
+		if end && l.span > 0 && !strings.Contains(v, ".") {
+			t = t.Add(l.span - time.Nanosecond)
+		}
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("bad time %q", v)
+}
+
+// utf16Ranges converts byte offsets in s to UTF-16 code unit offsets.
+// Ranges are sorted and do not overlap, so one pass over s is enough.
+func utf16Ranges(s string, ranges [][2]int) [][2]int {
+	if len(ranges) == 0 {
+		return nil
+	}
+	out := make([][2]int, len(ranges))
+	bytePos, u16 := 0, 0
+	advance := func(to int) int {
+		for bytePos < to {
+			r, size := utf8.DecodeRuneInString(s[bytePos:])
+			if r >= 0x10000 {
+				u16 += 2
+			} else {
+				u16++
+			}
+			bytePos += size
+		}
+		return u16
+	}
+	for i, r := range ranges {
+		out[i] = [2]int{advance(r[0]), advance(r[1])}
+	}
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

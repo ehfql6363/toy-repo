@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>로그 분석기</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>로그 분석기</h1>
+  <span class="sub">파일은 이 PC의 메모리에만 올라가고, 서버를 끄면 사라집니다</span>
+</header>
+
+<main>
+  <section id="upload">
+    <label id="drop" for="file-input">
+      로그 파일을 여기로 끌어다 놓거나 클릭해서 고르세요 (여러 개 가능, .gz 지원)
+      <input type="file" id="file-input" multiple>
+    </label>
+    <div id="upload-status" role="status"></div>
+  </section>
+
+  <section id="files-section" hidden>
+    <h2>파일</h2>
+    <table id="files">
+      <thead>
+        <tr><th><input type="checkbox" id="files-all" checked aria-label="전체 선택"></th>
+            <th>이름</th><th>줄</th><th>항목</th><th>시간 범위</th><th>레벨</th><th></th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section id="filters" hidden>
+    <h2>검색</h2>
+    <form id="search-form">
+      <div class="row">
+        <input type="search" id="text" placeholder="검색어 (예: timeout, user=42)" autocomplete="off">
+        <label><input type="checkbox" id="regex"> 정규식</label>
+        <label><input type="checkbox" id="case"> 대소문자 구분</label>
+      </div>
+      <div class="row">
+        <label>시작 <input type="datetime-local" id="from" step="1"></label>
+        <label>종료 <input type="datetime-local" id="to" step="1"></label>
+        <button type="button" id="clear-time">시간 지우기</button>
+      </div>
+      <div class="row" id="levels"></div>
+      <div class="row">
+        <button type="submit">검색</button>
+        <button type="button" id="reset">초기화</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="results-section" hidden>
+    <div id="summary" role="status"></div>
+    <table id="results">
+      <thead><tr><th>시각</th><th>레벨</th><th>위치</th><th>메시지</th></tr></thead>
+      <tbody></tbody>
+    </table>
+    <button type="button" id="more" hidden>더 보기</button>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

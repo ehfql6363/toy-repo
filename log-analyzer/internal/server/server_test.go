@@ -1,0 +1,253 @@
+package server
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
+)
+
+func newTestServer(maxUpload int64) (http.Handler, *store.Store) {
+	st := store.New()
+	static := fstest.MapFS{"index.html": {Data: []byte("<h1>ok</h1>")}}
+	return New(Config{MaxUploadBytes: maxUpload, Loc: time.UTC}, st, static), st
+}
+
+type upload struct {
+	name string
+	data []byte
+}
+
+func multipartBody(t *testing.T, files ...upload) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for _, f := range files {
+		w, err := mw.CreateFormFile("files", f.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Write(f.data)
+	}
+	mw.Close()
+	return &buf, mw.FormDataContentType()
+}
+
+func do(t *testing.T, h http.Handler, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	if req.Host == "example.com" { // httptest default
+		req.Host = "localhost:8080"
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func uploadReq(t *testing.T, files ...upload) *http.Request {
+	body, ct := multipartBody(t, files...)
+	req := httptest.NewRequest("POST", "/api/files", body)
+	req.Header.Set("Content-Type", ct)
+	return req
+}
+
+func searchReq(body string) *http.Request {
+	req := httptest.NewRequest("POST", "/api/search", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+func gz(t *testing.T, s string) []byte {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	zw.Write([]byte(s))
+	zw.Close()
+	return buf.Bytes()
+}
+
+func TestUploadAndSearch(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+
+	rec := do(t, h, uploadReq(t,
+		upload{"C:\\logs\\app.log", []byte("2026-12-10 06:00:00 INFO 시작\n2026-12-10 06:00:02 ERROR 연결 실패 db\n")},
+		upload{"../web.log.gz", gz(t, `1.2.3.4 - - [10/Dec/2026:06:00:01 +0000] "GET /db HTTP/1.1" 503 0`+"\n")},
+	))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload status = %d: %s", rec.Code, rec.Body)
+	}
+	var files []fileJSON
+	json.Unmarshal(rec.Body.Bytes(), &files)
+	if len(files) != 2 || files[0].Name != "app.log" || files[1].Name != "web.log.gz" {
+		t.Fatalf("files = %+v", files)
+	}
+	if files[0].First != "2026-12-10 06:00:00.000" || files[0].LevelCounts["ERROR"] != 1 {
+		t.Errorf("summary = %+v", files[0])
+	}
+
+	rec = do(t, h, searchReq(`{"text":"DB","levels":["ERROR"]}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("search status = %d: %s", rec.Code, rec.Body)
+	}
+	var res searchResponse
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if res.Total != 2 || len(res.Hits) != 2 {
+		t.Fatalf("res = %+v", res)
+	}
+	// Merged in time order across files.
+	if res.Hits[0].File != "web.log.gz" || res.Hits[1].File != "app.log" {
+		t.Errorf("order = %s, %s", res.Hits[0].File, res.Hits[1].File)
+	}
+	// "ERROR 연결 실패 db": Korean is one UTF-16 unit per character.
+	if got, want := res.Hits[1].Highlights, [][2]int{{12, 14}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("highlights = %v, want %v", got, want)
+	}
+	if res.LevelCounts["ERROR"] != 2 || res.LevelCounts["INFO"] != 0 {
+		t.Errorf("level counts = %v", res.LevelCounts)
+	}
+
+	// Filter to one file.
+	rec = do(t, h, searchReq(`{"files":["`+files[0].ID+`"]}`))
+	json.Unmarshal(rec.Body.Bytes(), &res)
+	if res.Total != 2 || res.Hits[0].File != "app.log" {
+		t.Errorf("single-file res = %+v", res)
+	}
+
+	// Delete.
+	rec = do(t, h, httptest.NewRequest("DELETE", "/api/files/"+files[0].ID, nil))
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("delete status = %d", rec.Code)
+	}
+	rec = do(t, h, httptest.NewRequest("GET", "/api/files", nil))
+	json.Unmarshal(rec.Body.Bytes(), &files)
+	if len(files) != 1 {
+		t.Errorf("files after delete = %+v", files)
+	}
+}
+
+func TestSearchTimeRange(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	do(t, h, uploadReq(t, upload{"a.log", []byte(
+		"2026-12-10 06:09:59 INFO a\n2026-12-10 06:10:30 INFO b\n2026-12-10 06:11:00 INFO c\n")}))
+
+	tests := []struct {
+		body string
+		want int
+	}{
+		{`{"from":"2026-12-10T06:10","to":"2026-12-10T06:10"}`, 1}, // end minute is inclusive
+		{`{"from":"2026-12-10T06:10:00","to":"2026-12-10T06:10:59"}`, 1},
+		{`{"to":"2026-12-10T06:10:29.5"}`, 1}, // fraction is exact
+		{`{"from":"2026-12-10 06:10:30"}`, 2},
+	}
+	for _, tt := range tests {
+		rec := do(t, h, searchReq(tt.body))
+		var res searchResponse
+		json.Unmarshal(rec.Body.Bytes(), &res)
+		if rec.Code != http.StatusOK || res.Total != tt.want {
+			t.Errorf("%s: status %d total %d, want %d (%s)", tt.body, rec.Code, res.Total, tt.want, rec.Body)
+		}
+	}
+}
+
+func TestUploadErrors(t *testing.T) {
+	small, _ := newTestServer(1000)
+	big := upload{"big.log", bytes.Repeat([]byte("x\n"), 1000)}
+	if rec := do(t, small, uploadReq(t, big)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("too big: status = %d", rec.Code)
+	}
+
+	h, st := newTestServer(1 << 20)
+	if rec := do(t, h, uploadReq(t, upload{"bad.gz", []byte("not gzip")})); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad gzip: status = %d", rec.Code)
+	}
+	// A failing file aborts the whole upload: the good file is not kept.
+	if rec := do(t, h, uploadReq(t, upload{"ok.log", []byte("a\n")}, upload{"bad.gz", []byte("x")})); rec.Code != http.StatusBadRequest {
+		t.Errorf("mixed: status = %d", rec.Code)
+	}
+	if n := len(st.List()); n != 0 {
+		t.Errorf("store has %d files after failed uploads", n)
+	}
+	req := httptest.NewRequest("POST", "/api/files", strings.NewReader("x"))
+	req.Header.Set("Content-Type", "text/plain")
+	if rec := do(t, h, req); rec.Code != http.StatusBadRequest {
+		t.Errorf("not multipart: status = %d", rec.Code)
+	}
+}
+
+func TestSearchErrors(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	tests := []struct {
+		name string
+		req  *http.Request
+		want int
+	}{
+		{"bad regex", searchReq(`{"text":"(","regex":true}`), http.StatusBadRequest},
+		{"bad time", searchReq(`{"from":"yesterday"}`), http.StatusBadRequest},
+		{"bad json", searchReq(`{`), http.StatusBadRequest},
+		{"form content type", func() *http.Request {
+			r := httptest.NewRequest("POST", "/api/search", strings.NewReader("text=x"))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return r
+		}(), http.StatusUnsupportedMediaType},
+		{"unknown file delete", httptest.NewRequest("DELETE", "/api/files/999", nil), http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		if rec := do(t, h, tt.req); rec.Code != tt.want {
+			t.Errorf("%s: status = %d, want %d", tt.name, rec.Code, tt.want)
+		}
+	}
+}
+
+func TestGuard(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	tests := []struct {
+		name   string
+		host   string
+		origin string
+		method string
+		want   int
+	}{
+		{"localhost", "localhost:8080", "", "GET", http.StatusOK},
+		{"ipv4 loopback", "127.0.0.1:8080", "", "GET", http.StatusOK},
+		{"ipv6 loopback", "[::1]:8080", "", "GET", http.StatusOK},
+		{"rebinding host", "evil.example:8080", "", "GET", http.StatusForbidden},
+		{"same-origin post", "localhost:8080", "http://localhost:8080", "POST", http.StatusOK},
+		{"cross-origin post", "localhost:8080", "http://evil.example", "POST", http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		var req *http.Request
+		if tt.method == "GET" {
+			req = httptest.NewRequest("GET", "/", nil)
+		} else {
+			req = searchReq(`{}`)
+		}
+		req.Host = tt.host
+		if tt.origin != "" {
+			req.Header.Set("Origin", tt.origin)
+		}
+		rec := do(t, h, req)
+		if rec.Code != tt.want {
+			t.Errorf("%s: status = %d, want %d", tt.name, rec.Code, tt.want)
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: missing security headers", tt.name)
+		}
+	}
+}
+
+func TestUTF16Ranges(t *testing.T) {
+	s := "a😀b한c"
+	// byte offsets: a=0, 😀=1..5, b=5, 한=6..9, c=9
+	got := utf16Ranges(s, [][2]int{{5, 6}, {6, 9}, {9, 10}})
+	want := [][2]int{{3, 4}, {4, 5}, {5, 6}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

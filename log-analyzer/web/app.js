@@ -1,0 +1,281 @@
+'use strict';
+
+// Log text is untrusted: it only ever reaches the DOM through textContent.
+
+const LEVELS = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL', 'UNKNOWN'];
+const LEVEL_LABEL = { UNKNOWN: '레벨 없음' };
+const PAGE = 500;
+
+const $ = (sel) => document.querySelector(sel);
+
+const state = {
+  files: [],
+  excluded: new Set(), // file ids the user unchecked
+  query: null,         // last query sent, reused by "더 보기"
+  shown: 0,
+  seq: 0,              // drops responses that a newer search has overtaken
+};
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') node.className = v;
+    else if (k in node) node[k] = v;
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) node.append(c);
+  return node;
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, options);
+  if (res.status === 204) return null;
+  let body = null;
+  try { body = await res.json(); } catch { /* not JSON */ }
+  if (!res.ok) throw new Error((body && body.error) || `요청 실패 (${res.status})`);
+  return body;
+}
+
+function setStatus(node, text, isError = false) {
+  node.textContent = text;
+  node.classList.toggle('error', isError);
+}
+
+function formatBytes(n) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
+}
+
+// ---- Upload ----
+
+async function upload(fileList) {
+  const files = [...fileList];
+  if (files.length === 0) return;
+  const status = $('#upload-status');
+  const total = files.reduce((s, f) => s + f.size, 0);
+  setStatus(status, `${files.length}개 파일 (${formatBytes(total)}) 분석 중…`);
+
+  const form = new FormData();
+  for (const f of files) form.append('files', f, f.name);
+  try {
+    const added = await api('/api/files', { method: 'POST', body: form });
+    setStatus(status, `${added.length}개 파일을 올렸습니다: ${added.map((f) => f.name).join(', ')}`);
+    await refreshFiles();
+    await runSearch();
+  } catch (err) {
+    setStatus(status, `업로드 실패: ${err.message}`, true);
+  }
+}
+
+function setupUpload() {
+  const drop = $('#drop');
+  const input = $('#file-input');
+  input.addEventListener('change', () => { upload(input.files); input.value = ''; });
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    upload(e.dataTransfer.files);
+  });
+}
+
+// ---- Files ----
+
+async function refreshFiles() {
+  state.files = await api('/api/files');
+  const ids = new Set(state.files.map((f) => f.id));
+  for (const id of state.excluded) if (!ids.has(id)) state.excluded.delete(id);
+  renderFiles();
+}
+
+function levelSummary(counts) {
+  const cell = el('td', { class: 'levels-cell' });
+  for (const l of LEVELS) {
+    if (counts[l]) cell.append(el('span', { class: `lvl lvl-${l}` }, `${LEVEL_LABEL[l] || l} ${counts[l]}`));
+  }
+  return cell;
+}
+
+function renderFiles() {
+  const has = state.files.length > 0;
+  $('#files-section').hidden = !has;
+  $('#filters').hidden = !has;
+  if (!has) $('#results-section').hidden = true;
+
+  const tbody = $('#files tbody');
+  tbody.replaceChildren();
+  for (const f of state.files) {
+    const check = el('input', { type: 'checkbox', checked: !state.excluded.has(f.id) });
+    check.setAttribute('aria-label', `${f.name} 포함`);
+    check.addEventListener('change', () => {
+      if (check.checked) state.excluded.delete(f.id); else state.excluded.add(f.id);
+      syncAllCheckbox();
+      runSearch();
+    });
+    const del = el('button', { type: 'button' }, '삭제');
+    del.addEventListener('click', () => deleteFile(f));
+    const range = f.first ? `${f.first} ~ ${f.last}` : '시각 정보 없음';
+    tbody.append(el('tr', {},
+      el('td', {}, check),
+      el('td', { title: formatBytes(f.size) }, f.name),
+      el('td', { class: 'num' }, f.lines.toLocaleString()),
+      el('td', { class: 'num' }, f.entries.toLocaleString()),
+      el('td', {}, range),
+      levelSummary(f.levelCounts),
+      el('td', {}, del),
+    ));
+  }
+  syncAllCheckbox();
+}
+
+function syncAllCheckbox() {
+  const all = $('#files-all');
+  const n = state.excluded.size;
+  all.checked = n === 0;
+  all.indeterminate = n > 0 && n < state.files.length;
+}
+
+async function deleteFile(f) {
+  if (!confirm(`${f.name} 파일을 목록에서 지울까요?`)) return;
+  try {
+    await api(`/api/files/${encodeURIComponent(f.id)}`, { method: 'DELETE' });
+  } catch (err) {
+    setStatus($('#upload-status'), `삭제 실패: ${err.message}`, true);
+  }
+  await refreshFiles();
+  if (state.files.length) await runSearch();
+}
+
+// ---- Search ----
+
+function setupLevels() {
+  const box = $('#levels');
+  for (const l of LEVELS) {
+    const check = el('input', { type: 'checkbox', checked: true, value: l });
+    check.addEventListener('change', () => runSearch());
+    box.append(el('label', { class: 'lvl-toggle' },
+      check,
+      el('span', { class: `lvl lvl-${l}` }, LEVEL_LABEL[l] || l),
+      el('span', { class: 'count', id: `count-${l}` }, '')));
+  }
+}
+
+function buildQuery() {
+  const checked = [...document.querySelectorAll('#levels input:checked')].map((c) => c.value);
+  const included = state.files.filter((f) => !state.excluded.has(f.id)).map((f) => f.id);
+  return {
+    // Empty lists mean "all" to the server.
+    files: state.excluded.size ? included : [],
+    levels: checked.length === LEVELS.length ? [] : checked,
+    from: $('#from').value,
+    to: $('#to').value,
+    text: $('#text').value,
+    regex: $('#regex').checked,
+    caseSensitive: $('#case').checked,
+  };
+}
+
+async function runSearch(append = false) {
+  const summary = $('#summary');
+  $('#results-section').hidden = false;
+
+  if (!append) {
+    const q = buildQuery();
+    if (state.files.length && state.excluded.size === state.files.length) {
+      showEmpty('파일을 하나 이상 선택하세요');
+      return;
+    }
+    if (document.querySelectorAll('#levels input:checked').length === 0) {
+      showEmpty('레벨을 하나 이상 선택하세요');
+      return;
+    }
+    state.query = q;
+    state.shown = 0;
+  }
+  if (!state.query) return;
+  const seq = ++state.seq;
+
+  try {
+    const res = await api('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...state.query, offset: state.shown, limit: PAGE }),
+    });
+    if (seq !== state.seq) return;
+    renderHits(res.hits, append);
+    state.shown += res.hits.length;
+    for (const l of LEVELS) $(`#count-${l}`).textContent = `(${(res.levelCounts[l] || 0).toLocaleString()})`;
+    setStatus(summary, res.total === 0
+      ? '일치하는 로그가 없습니다'
+      : `${res.total.toLocaleString()}건 중 ${state.shown.toLocaleString()}건 표시`);
+    $('#more').hidden = state.shown >= res.total;
+  } catch (err) {
+    if (seq !== state.seq) return;
+    setStatus(summary, err.message, true);
+    if (!append) $('#results tbody').replaceChildren();
+    $('#more').hidden = true;
+  }
+}
+
+function showEmpty(message) {
+  state.seq++;
+  state.query = null;
+  setStatus($('#summary'), message, true);
+  $('#results tbody').replaceChildren();
+  $('#more').hidden = true;
+}
+
+// highlight splits text at the given UTF-16 ranges and wraps matches in <mark>.
+function highlight(text, ranges) {
+  const frag = document.createDocumentFragment();
+  let pos = 0;
+  for (const [start, end] of ranges || []) {
+    if (start < pos || end <= start) continue;
+    frag.append(text.slice(pos, start), el('mark', {}, text.slice(start, end)));
+    pos = end;
+  }
+  frag.append(text.slice(pos));
+  return frag;
+}
+
+function renderHits(hits, append) {
+  const tbody = $('#results tbody');
+  if (!append) tbody.replaceChildren();
+  const rows = document.createDocumentFragment();
+  for (const h of hits) {
+    rows.append(el('tr', {},
+      el('td', { class: 'time' }, h.time || '—'),
+      el('td', {}, el('span', { class: `lvl lvl-${h.level}` }, LEVEL_LABEL[h.level] || h.level)),
+      el('td', { class: 'where', title: h.file }, `${h.file}:${h.line}`),
+      el('td', { class: 'msg' }, highlight(h.message, h.highlights)),
+    ));
+  }
+  tbody.append(rows);
+}
+
+function setupSearch() {
+  $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); runSearch(); });
+  $('#more').addEventListener('click', () => runSearch(true));
+  for (const id of ['#regex', '#case', '#from', '#to']) $(id).addEventListener('change', () => runSearch());
+  $('#clear-time').addEventListener('click', () => { $('#from').value = ''; $('#to').value = ''; runSearch(); });
+  $('#reset').addEventListener('click', () => {
+    $('#search-form').reset();
+    for (const c of document.querySelectorAll('#levels input')) c.checked = true;
+    runSearch();
+  });
+  $('#files-all').addEventListener('change', (e) => {
+    if (e.target.checked) state.excluded.clear();
+    else for (const f of state.files) state.excluded.add(f.id);
+    renderFiles();
+    runSearch();
+  });
+}
+
+setupUpload();
+setupLevels();
+setupSearch();
+refreshFiles().then(() => { if (state.files.length) runSearch(); })
+  .catch((err) => setStatus($('#upload-status'), err.message, true));

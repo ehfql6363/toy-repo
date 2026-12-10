@@ -1,0 +1,77 @@
+// Command log-analyzer serves a local web UI for searching log files.
+package main
+
+import (
+	"embed"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/server"
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
+)
+
+//go:embed web
+var webFiles embed.FS
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:8080", "listen address; keep a loopback address unless others must reach it")
+	maxUploadMB := flag.Int64("max-upload-mb", 1024, "largest upload request, in MB")
+	allowHosts := flag.String("allow-host", "", "extra comma-separated host names to accept in the Host header")
+	tz := flag.String("tz", "", "IANA time zone for timestamps without a zone, e.g. Asia/Seoul (default: system zone)")
+	flag.Parse()
+
+	loc := time.Local
+	if *tz != "" {
+		l, err := time.LoadLocation(*tz)
+		if err != nil {
+			log.Fatalf("-tz: %v", err)
+		}
+		loc = l
+	}
+
+	var hosts []string
+	for _, h := range strings.Split(*allowHosts, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	host, port, err := net.SplitHostPort(*addr)
+	if err != nil {
+		log.Fatalf("-addr: %v", err)
+	}
+	if ip := net.ParseIP(host); host != "" && host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		fmt.Fprintf(os.Stderr, "경고: %s 에서 수신합니다. 같은 네트워크의 다른 PC에서도 접속할 수 있습니다.\n", host)
+		if ip == nil || !ip.IsUnspecified() {
+			hosts = append(hosts, host)
+		}
+	}
+
+	static, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		log.Fatal(err)
+	}
+	handler := server.New(server.Config{
+		MaxUploadBytes: *maxUploadMB << 20,
+		Loc:            loc,
+		AllowedHosts:   hosts,
+	}, store.New(), static)
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	shown := host
+	if shown == "" || shown == "0.0.0.0" || shown == "::" {
+		shown = "localhost"
+	}
+	fmt.Printf("로그 분석기: http://%s/ (중지: Ctrl+C)\n", net.JoinHostPort(shown, port))
+	log.Fatal(srv.ListenAndServe())
+}
