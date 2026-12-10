@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -145,29 +146,86 @@ func TestParseMultiline(t *testing.T) {
 	if lines != 8 {
 		t.Errorf("lines = %d, want 8", lines)
 	}
-	if len(entries) != 4 {
-		t.Fatalf("got %d entries, want 4: %+v", len(entries), entries)
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3: %+v", len(entries), entries)
 	}
 
-	// The exception line has no leading space, so it is its own plain entry;
-	// the indented and "Caused by" lines merge into it.
-	if got := entries[0].Message; got != "ERROR request failed" {
-		t.Errorf("entry 0 message = %q", got)
+	// The exception header, frames and "Caused by" merge into the ERROR entry.
+	wantTrace := "ERROR request failed\njava.lang.IllegalStateException: boom\n\tat com.example.A.run(A.java:10)\nCaused by: java.io.IOException\n  ... 3 more"
+	if got := entries[0].Message; got != wantTrace {
+		t.Errorf("entry 0 message = %q, want %q", got, wantTrace)
 	}
-	wantTrace := "java.lang.IllegalStateException: boom\n\tat com.example.A.run(A.java:10)\nCaused by: java.io.IOException\n  ... 3 more"
-	if got := entries[1].Message; got != wantTrace {
-		t.Errorf("entry 1 message = %q, want %q", got, wantTrace)
-	}
-	if entries[1].Line != 2 || entries[2].Line != 7 || entries[3].Line != 8 {
-		t.Errorf("line numbers = %d, %d, %d", entries[1].Line, entries[2].Line, entries[3].Line)
+	if entries[1].Line != 7 || entries[2].Line != 8 {
+		t.Errorf("line numbers = %d, %d", entries[1].Line, entries[2].Line)
 	}
 
 	// Entries without a timestamp sort with the last timestamp above them.
-	if !entries[1].Time.IsZero() || !entries[1].SortKey.Equal(entries[0].Time) {
-		t.Errorf("entry 1 time/sortkey = %v / %v", entries[1].Time, entries[1].SortKey)
+	if !entries[2].Time.IsZero() || !entries[2].SortKey.Equal(entries[1].Time) {
+		t.Errorf("entry 2 time/sortkey = %v / %v", entries[2].Time, entries[2].SortKey)
 	}
-	if !entries[3].SortKey.Equal(entries[2].Time) {
-		t.Errorf("entry 3 sortkey = %v, want %v", entries[3].SortKey, entries[2].Time)
+}
+
+func TestParseContinuations(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string // entry messages
+	}{
+		{
+			name: "python traceback with chained exception",
+			input: "2026-12-10 06:10:38 ERROR job failed\n" +
+				"Traceback (most recent call last):\n" +
+				"  File \"a.py\", line 3, in <module>\n" +
+				"KeyError: 'x'\n" +
+				"\n" +
+				"During handling of the above exception, another exception occurred:\n" +
+				"\n" +
+				"Traceback (most recent call last):\n" +
+				"  File \"a.py\", line 5, in <module>\n" +
+				"requests.HTTPError: 500\n" +
+				"Next line\n",
+			want: []string{
+				"ERROR job failed\nTraceback (most recent call last):\n  File \"a.py\", line 3, in <module>\nKeyError: 'x'\n" +
+					"During handling of the above exception, another exception occurred:\nTraceback (most recent call last):\n" +
+					"  File \"a.py\", line 5, in <module>\nrequests.HTTPError: 500",
+				"Next line",
+			},
+		},
+		{
+			name:  "traceback closes after its exception line",
+			input: "start\nTraceback (most recent call last):\n  File \"a.py\"\nValueError: bad\nValueError: separate\n",
+			want:  []string{"start\nTraceback (most recent call last):\n  File \"a.py\"\nValueError: bad", "ValueError: separate"},
+		},
+		{
+			name:  "plain Error line outside a traceback is its own entry",
+			input: "2026-12-10 06:10:38 INFO a\nError: connection refused\n",
+			want:  []string{"INFO a", "Error: connection refused"},
+		},
+		{
+			name:  "java exception header without message and JVM thread header",
+			input: "x\njava.lang.OutOfMemoryError\nException in thread \"main\" java.lang.RuntimeException: y\n",
+			want:  []string{"x\njava.lang.OutOfMemoryError\nException in thread \"main\" java.lang.RuntimeException: y"},
+		},
+		{
+			name:  "dotted name that is not an exception stays separate",
+			input: "x\nconfig.Loader: loaded 3 files\n",
+			want:  []string{"x", "config.Loader: loaded 3 files"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries, _, err := Parser{Loc: kst}.Parse(strings.NewReader(tt.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, e := range entries {
+				got = append(got, e.Message)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("messages:\n got %q\nwant %q", got, tt.want)
+			}
+		})
 	}
 }
 

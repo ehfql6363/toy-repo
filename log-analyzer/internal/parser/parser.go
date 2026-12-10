@@ -75,6 +75,7 @@ func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
 		lineNo   int
 		lastTime time.Time
 		cont     []string // continuation lines of the last entry, joined when it is complete
+		inTrace  bool     // the last entry holds an open Python traceback
 	)
 	flush := func() {
 		if len(cont) > 0 {
@@ -92,11 +93,15 @@ func (p Parser) Parse(r io.Reader) ([]Entry, int, error) {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		if len(entries) > 0 && isContinuation(line) {
-			cont = append(cont, line)
-			continue
+		if len(entries) > 0 {
+			if merge, trace := continues(line, inTrace); merge {
+				cont = append(cont, line)
+				inTrace = trace
+				continue
+			}
 		}
 		flush()
+		inTrace = isTracebackStart(line)
 
 		e := parseLine(line, loc)
 		e.Line = lineNo
@@ -132,14 +137,69 @@ func backfillSortKeys(entries []Entry) {
 	}
 }
 
-// isContinuation reports whether line belongs to the entry above it:
-// an indented line, a "Caused by:" line, or a Java stack frame.
-func isContinuation(line string) bool {
-	switch line[0] {
-	case ' ', '\t':
-		return true
+// continues reports whether line belongs to the entry above it, and
+// whether a Python traceback is still open after it. inTrace says whether
+// one is open before it. A line continues the entry above when it is
+//   - indented,
+//   - a Java stack frame, "Caused by:" line or exception header such as
+//     "java.sql.SQLException: msg" or "Exception in thread "main" ...",
+//   - a Python traceback's first line, the lines that chain two tracebacks,
+//     or, inside a traceback, its closing "ValueError: msg" line.
+func continues(line string, inTrace bool) (merge, trace bool) {
+	switch {
+	case line[0] == ' ' || line[0] == '\t':
+		return true, inTrace
+	case isTracebackStart(line):
+		return true, true
+	case strings.HasPrefix(line, "During handling of the above exception") ||
+		strings.HasPrefix(line, "The above exception was the direct cause"):
+		return true, true
+	case inTrace && isPythonExceptionLine(line):
+		return true, false
+	case strings.HasPrefix(line, "Caused by:") || strings.HasPrefix(line, "Exception in thread ") ||
+		isJavaFrame(line) || isJavaExceptionHeader(line):
+		return true, false
 	}
-	return strings.HasPrefix(line, "Caused by:") || isJavaFrame(line)
+	return false, false
+}
+
+func isTracebackStart(line string) bool {
+	return strings.HasPrefix(line, "Traceback (most recent call last):")
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' || isDigit(c) || (c|0x20 >= 'a' && c|0x20 <= 'z')
+}
+
+// exceptionName returns the dotted name at the start of line when it is
+// followed by ":" or the end of the line, as in "pkg.FooError: msg".
+func exceptionName(line string) (string, bool) {
+	i := 0
+	for i < len(line) && (isIdentByte(line[i]) || line[i] == '.') {
+		i++
+	}
+	if i == 0 || (i < len(line) && line[i] != ':') {
+		return "", false
+	}
+	return line[:i], true
+}
+
+// isJavaExceptionHeader matches "java.sql.SQLTimeoutException: msg": a
+// qualified class name ending in Exception, Error or Throwable. The dot
+// keeps plain "Error: msg" log lines from being merged.
+func isJavaExceptionHeader(line string) bool {
+	name, ok := exceptionName(line)
+	if !ok || !strings.Contains(name, ".") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	return strings.HasSuffix(name, "Exception") || strings.HasSuffix(name, "Error") || strings.HasSuffix(name, "Throwable")
+}
+
+// isPythonExceptionLine matches the last line of a traceback, such as
+// "ValueError: bad value", "KeyboardInterrupt" or "requests.HTTPError: 500".
+func isPythonExceptionLine(line string) bool {
+	name, ok := exceptionName(line)
+	return ok && ((name[0] >= 'A' && name[0] <= 'Z') || strings.Contains(name, "."))
 }
 
 // isJavaFrame reports whether line looks like "at pkg.Class.method(File.java:10)".
