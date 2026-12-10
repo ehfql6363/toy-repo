@@ -354,6 +354,10 @@ func (s *server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "파일을 찾을 수 없습니다")
 		return
 	}
+	// The cached hits point into the deleted file; drop them so its memory is freed.
+	s.cache.mu.Lock()
+	s.cache.key, s.cache.res = "", search.Result{}
+	s.cache.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 

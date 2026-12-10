@@ -13,6 +13,8 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/parser"
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/search"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
 )
 
@@ -355,5 +357,24 @@ func TestMemoryLimit(t *testing.T) {
 	}
 	if rec := do(t, h, uploadReq(t, sixty)); rec.Code != http.StatusCreated {
 		t.Fatalf("after delete: status %d", rec.Code)
+	}
+}
+
+func TestDeleteDropsCachedHits(t *testing.T) {
+	st := store.New()
+	s := &server{cfg: Config{Loc: time.UTC}, store: st}
+	entries, lines, _ := parser.Parser{}.Parse(strings.NewReader("x\n"))
+	f := store.NewFile("a.log", 2, lines, entries)
+	st.Add(f)
+	if res, _ := s.cache.run(st, nil, search.Query{}); len(res.Hits) != 1 {
+		t.Fatalf("hits = %d", len(res.Hits))
+	}
+
+	req := httptest.NewRequest("DELETE", "/api/files/"+f.ID, nil)
+	req.SetPathValue("id", f.ID)
+	rec := httptest.NewRecorder()
+	s.deleteFile(rec, req)
+	if rec.Code != http.StatusNoContent || s.cache.res.Hits != nil || s.cache.key != "" {
+		t.Fatalf("status %d, cached hits %d: cache still holds the deleted file", rec.Code, len(s.cache.res.Hits))
 	}
 }

@@ -12,9 +12,10 @@ import (
 )
 
 // EntryOverhead is the estimated memory one parsed entry takes besides its
-// text: the Entry struct, string headers and slice growth. Measured: 20
-// million two-byte lines took about 7.5 GB, or about 375 bytes per entry.
-const EntryOverhead = 384
+// text: the Entry struct, string headers and slice growth (measured: 20
+// million two-byte lines took about 7.5 GB, about 375 bytes each), plus 64
+// bytes for the search hit that points to it in the cached search result.
+const EntryOverhead = 448
 
 // ErrMemoryLimit is returned by AddAll when the files do not fit.
 var ErrMemoryLimit = errors.New("memory limit reached")

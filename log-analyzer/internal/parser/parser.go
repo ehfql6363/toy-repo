@@ -35,14 +35,6 @@ const (
 // Levels lists every level, unknown last.
 var Levels = []Level{LevelTrace, LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal, LevelUnknown}
 
-// Format names the detected format of an entry's first line.
-const (
-	FormatApp    = "app"
-	FormatAccess = "access"
-	FormatJSON   = "json"
-	FormatPlain  = "plain"
-)
-
 // MaxLineBytes is the longest line the parser accepts.
 const MaxLineBytes = 16 << 20
 
@@ -52,7 +44,6 @@ type Entry struct {
 	Time    time.Time // zero when the record has no timestamp
 	SortKey time.Time // Time, else the nearest timestamp above it in the file, else the first one below it; zero if the file has none
 	Level   Level
-	Format  string
 	Message string // text shown and searched; continuation lines joined by "\n"
 }
 
@@ -244,7 +235,7 @@ func parseLine(line string, loc *time.Location) Entry {
 	if e, ok := parseAccess(line); ok {
 		return e
 	}
-	return Entry{Format: FormatPlain, Level: levelFromTokens(line), Message: line}
+	return Entry{Level: levelFromTokens(line), Message: line}
 }
 
 // parseApp handles lines that start with an ISO-like timestamp, such as
@@ -260,7 +251,7 @@ func parseApp(line string, loc *time.Location) (Entry, bool) {
 		return Entry{}, false
 	}
 	rest := line[n:]
-	return Entry{Time: t, Level: levelFromTokens(rest), Format: FormatApp, Message: rest}, true
+	return Entry{Time: t, Level: levelFromTokens(rest), Message: rest}, true
 }
 
 // parseAccess handles the Nginx/Apache common and combined log formats.
@@ -281,7 +272,7 @@ func parseAccess(line string) (Entry, bool) {
 	case f.status >= 400:
 		level = LevelWarn
 	}
-	return Entry{Time: t, Level: level, Format: FormatAccess, Message: line}, true
+	return Entry{Time: t, Level: level, Message: line}, true
 }
 
 var (
@@ -295,7 +286,7 @@ func parseJSON(line string, loc *time.Location) (Entry, bool) {
 	if err := json.Unmarshal([]byte(line), &obj); err != nil {
 		return Entry{}, false
 	}
-	e := Entry{Format: FormatJSON}
+	e := Entry{}
 	used := map[string]bool{}
 
 	if k, v := pick(obj, jsonTimeKeys); k != "" {

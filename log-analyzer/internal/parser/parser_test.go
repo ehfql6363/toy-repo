@@ -12,103 +12,102 @@ var kst = time.FixedZone("KST", 9*3600)
 
 func TestParseLine(t *testing.T) {
 	tests := []struct {
-		name   string
-		line   string
-		time   time.Time // zero means no timestamp expected
-		level  Level
-		format string
-		msg    string
+		name  string
+		line  string
+		time  time.Time // zero means no timestamp expected
+		level Level
+		msg   string
 	}{
 		{
 			name: "app space separated", line: "2026-12-10 06:10:38 ERROR [main] db down",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelError, format: FormatApp, msg: "ERROR [main] db down",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelError, msg: "ERROR [main] db down",
 		},
 		{
 			name: "app comma millis (log4j)", line: "2026-12-10 06:10:38,123 WARN  slow query",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 123e6, kst), level: LevelWarn, format: FormatApp, msg: "WARN  slow query",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 123e6, kst), level: LevelWarn, msg: "WARN  slow query",
 		},
 		{
 			name: "app ISO with Z", line: "2026-12-10T06:10:38.5Z [info] started",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 5e8, time.UTC), level: LevelInfo, format: FormatApp, msg: "[info] started",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 5e8, time.UTC), level: LevelInfo, msg: "[info] started",
 		},
 		{
 			name: "app zone without colon", line: "2026-12-10 06:10:38 +0000 DEBUG x",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelDebug, format: FormatApp, msg: "DEBUG x",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelDebug, msg: "DEBUG x",
 		},
 		{
 			name: "app bracketed time, level after thread", line: "[2026-12-10 06:10:38] [worker-1] FATAL out of memory",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelFatal, format: FormatApp, msg: "[worker-1] FATAL out of memory",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelFatal, msg: "[worker-1] FATAL out of memory",
 		},
 		{
 			name: "app level alias in capitals", line: "2026-12-10 06:10:38 ERR boom",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelError, format: FormatApp, msg: "ERR boom",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelError, msg: "ERR boom",
 		},
 		{
 			name: "app no level", line: "2026-12-10 06:10:38 hello",
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelUnknown, format: FormatApp, msg: "hello",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelUnknown, msg: "hello",
 		},
 		{
 			name: "access 200", line: `127.0.0.1 - - [10/Dec/2026:06:10:38 +0000] "GET / HTTP/1.1" 200 612 "-" "curl/8.0"`,
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelInfo, format: FormatAccess,
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelInfo,
 			msg: `127.0.0.1 - - [10/Dec/2026:06:10:38 +0000] "GET / HTTP/1.1" 200 612 "-" "curl/8.0"`,
 		},
 		{
 			name: "access 404 is warn", line: `10.0.0.1 - bob [10/Dec/2026:06:10:38 +0900] "GET /x HTTP/1.1" 404 0`,
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelWarn, format: FormatAccess,
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, kst), level: LevelWarn,
 			msg: `10.0.0.1 - bob [10/Dec/2026:06:10:38 +0900] "GET /x HTTP/1.1" 404 0`,
 		},
 		{
 			name: "access 503 is error", line: `10.0.0.1 - - [10/Dec/2026:06:10:38 +0000] "POST /api HTTP/1.1" 503 -`,
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelError, format: FormatAccess,
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelError,
 			msg: `10.0.0.1 - - [10/Dec/2026:06:10:38 +0000] "POST /api HTTP/1.1" 503 -`,
 		},
 		{
 			name: "json with extra fields", line: `{"time":"2026-12-10T06:10:38Z","level":"warn","msg":"retry","attempt":3,"host":"a"}`,
-			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelWarn, format: FormatJSON, msg: "retry attempt=3 host=a",
+			time: time.Date(2026, 12, 10, 6, 10, 38, 0, time.UTC), level: LevelWarn, msg: "retry attempt=3 host=a",
 		},
 		{
 			name: "json pino numeric level and epoch millis", line: `{"level":50,"time":1796883038000,"msg":"failed"}`,
-			time: time.UnixMilli(1796883038000), level: LevelError, format: FormatJSON, msg: "failed",
+			time: time.UnixMilli(1796883038000), level: LevelError, msg: "failed",
 		},
 		{
 			name: "json epoch seconds with fraction", line: `{"ts":1796883038.25,"msg":"s"}`,
-			time: time.Unix(1796883038, 25e7), format: FormatJSON, msg: "s",
+			time: time.Unix(1796883038, 25e7), msg: "s",
 		},
 		{
 			name: "json epoch microseconds", line: `{"ts":1796883038000000,"msg":"us"}`,
-			time: time.UnixMicro(1796883038000000), format: FormatJSON, msg: "us",
+			time: time.UnixMicro(1796883038000000), msg: "us",
 		},
 		{
 			name: "json epoch nanoseconds", line: `{"ts":1796883038000000000,"msg":"ns"}`,
-			time: time.Unix(0, 1796883038000000000), format: FormatJSON, msg: "ns",
+			time: time.Unix(0, 1796883038000000000), msg: "ns",
 		},
 		{
 			name: "json epoch out of range is ignored", line: `{"ts":1e20,"msg":"big"}`,
-			format: FormatJSON, msg: "big ts=100000000000000000000",
+			msg: "big ts=100000000000000000000",
 		},
 		{
 			name: "json without msg keeps raw line", line: `{"severity":"ERROR","event":"x"}`,
-			level: LevelError, format: FormatJSON, msg: `{"severity":"ERROR","event":"x"}`,
+			level: LevelError, msg: `{"severity":"ERROR","event":"x"}`,
 		},
 		{
 			name: "invalid json falls back to plain", line: `{not json ERROR`,
-			level: LevelError, format: FormatPlain, msg: `{not json ERROR`,
+			level: LevelError, msg: `{not json ERROR`,
 		},
 		{
 			name: "plain with level word", line: "Error: connection refused",
-			level: LevelError, format: FormatPlain, msg: "Error: connection refused",
+			level: LevelError, msg: "Error: connection refused",
 		},
 		{
 			name: "plain English alias word is not a level", line: "everything is fine",
-			level: LevelUnknown, format: FormatPlain, msg: "everything is fine",
+			level: LevelUnknown, msg: "everything is fine",
 		},
 		{
 			name: "plain alias in capitals is a level", line: "SEVERE: disk full",
-			level: LevelError, format: FormatPlain, msg: "SEVERE: disk full",
+			level: LevelError, msg: "SEVERE: disk full",
 		},
 		{
 			name: "invalid date is plain", line: "2026-13-45 99:99:99 ERROR x",
-			level: LevelError, format: FormatPlain, msg: "2026-13-45 99:99:99 ERROR x",
+			level: LevelError, msg: "2026-13-45 99:99:99 ERROR x",
 		},
 	}
 	for _, tt := range tests {
@@ -119,9 +118,6 @@ func TestParseLine(t *testing.T) {
 			}
 			if e.Level != tt.level {
 				t.Errorf("level = %q, want %q", e.Level, tt.level)
-			}
-			if e.Format != tt.format {
-				t.Errorf("format = %q, want %q", e.Format, tt.format)
 			}
 			if e.Message != tt.msg {
 				t.Errorf("message = %q, want %q", e.Message, tt.msg)
