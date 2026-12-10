@@ -269,10 +269,9 @@ var errDataLimit = errors.New("data limit reached")
 // and entry caps are checked separately while parsing, so parsing stops
 // early, and the total is checked once at the end.
 func (s *server) parsePart(part io.Reader, name string, budget int64) (*store.File, error) {
-	counter := &countingReader{r: part, limit: -1}
-	var src io.Reader = counter
+	src := part
 	if strings.HasSuffix(strings.ToLower(name), ".gz") {
-		zr, err := gzip.NewReader(counter)
+		zr, err := gzip.NewReader(part)
 		if err != nil {
 			return nil, fmt.Errorf("gzip 파일을 열 수 없습니다: %w", err)
 		}

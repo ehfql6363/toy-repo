@@ -27,7 +27,6 @@ type File struct {
 	Size        int64 // bytes read, after gzip decompression
 	Lines       int
 	Entries     []parser.Entry
-	Uploaded    time.Time
 	First, Last time.Time // earliest and latest timestamps; zero if none
 	LevelCounts map[parser.Level]int
 }
@@ -39,7 +38,6 @@ func NewFile(name string, size int64, lines int, entries []parser.Entry) *File {
 		Size:        size,
 		Lines:       lines,
 		Entries:     entries,
-		Uploaded:    time.Now(),
 		LevelCounts: map[parser.Level]int{},
 	}
 	for _, e := range entries {

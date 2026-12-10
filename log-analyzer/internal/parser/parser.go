@@ -32,9 +32,6 @@ const (
 	LevelFatal   Level = "FATAL"
 )
 
-// Levels lists every level, unknown last.
-var Levels = []Level{LevelTrace, LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal, LevelUnknown}
-
 // MaxLineBytes is the longest line the parser accepts.
 const MaxLineBytes = 16 << 20
 
