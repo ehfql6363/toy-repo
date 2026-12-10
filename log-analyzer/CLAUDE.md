@@ -28,6 +28,7 @@ go test -run=^$ -fuzz=FuzzParse -fuzztime=30s ./internal/parser
 go test -run=^$ -fuzz=FuzzScanAppStamp -fuzztime=30s ./internal/parser   # scanner vs reference regex
 go test -run=^$ -fuzz=FuzzScanAccess -fuzztime=30s ./internal/parser
 go test -run=^$ -fuzz=FuzzLiteralMatchers -fuzztime=30s ./internal/search
+go test -run=^$ -fuzz=FuzzWholeWord -fuzztime=30s ./internal/search
 go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .

@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // matcher finds non-overlapping matches, left to right, like
@@ -23,15 +24,26 @@ func newMatcher(q Query) (matcher, error) {
 		return nil, ErrPatternTooLong
 	}
 	if q.Regex {
-		return compileRegex(q.Text, q.CaseSensitive)
+		m, err := compileRegex(q.Text, q.CaseSensitive)
+		if err != nil || !q.WholeWord {
+			return m, err
+		}
+		return wholeWordRegex{m.(regexMatcher)}, nil
 	}
-	if q.CaseSensitive || !hasCase(q.Text) {
-		return exactMatcher(q.Text), nil
+	var lit literal
+	switch {
+	case q.CaseSensitive || !hasCase(q.Text):
+		lit = exactLiteral(q.Text)
+	case isASCII(q.Text):
+		lit = asciiFoldLiteral(strings.ToLower(q.Text))
+	default:
+		m, err := compileRegex(regexp.QuoteMeta(q.Text), false)
+		if err != nil || !q.WholeWord {
+			return m, err
+		}
+		return wholeWordRegex{m.(regexMatcher)}, nil
 	}
-	if isASCII(q.Text) {
-		return asciiFoldMatcher(strings.ToLower(q.Text)), nil
-	}
-	return compileRegex(regexp.QuoteMeta(q.Text), false)
+	return literalMatcher{lit: lit, wholeWord: q.WholeWord}, nil
 }
 
 // compileRegex builds a regex matcher. Go's regexp runs in linear time,
@@ -61,38 +73,58 @@ func (m regexMatcher) findAll(s string, n int) [][2]int {
 	return out
 }
 
-// exactMatcher matches its text byte for byte.
-type exactMatcher string
+// literal finds a fixed text. index returns the first match in s and its
+// length, or -1.
+type literal interface {
+	index(s string) (int, int)
+}
 
-func (m exactMatcher) findAll(s string, n int) [][2]int {
-	p := string(m)
+// literalMatcher finds a literal's matches, left to right, without overlap.
+// With wholeWord, a match counts only when it does not touch a word
+// character on either side; a rejected match does not hide a later,
+// overlapping one.
+type literalMatcher struct {
+	lit       literal
+	wholeWord bool
+}
+
+func (m literalMatcher) findAll(s string, n int) [][2]int {
 	var out [][2]int
-	for pos := 0; len(out) < n; {
-		i := strings.Index(s[pos:], p)
+	for pos := 0; pos <= len(s) && len(out) < n; {
+		i, size := m.lit.index(s[pos:])
 		if i < 0 {
 			break
 		}
-		start := pos + i
-		out = append(out, [2]int{start, start + len(p)})
-		pos = start + len(p)
+		start, end := pos+i, pos+i+size
+		if m.wholeWord && !isWordMatch(s, start, end) {
+			_, step := utf8.DecodeRuneInString(s[start:])
+			pos = start + max(step, 1)
+			continue
+		}
+		out = append(out, [2]int{start, end})
+		pos = end
 	}
 	return out
 }
 
-// asciiFoldMatcher matches its lower-case ASCII text ignoring ASCII case.
+// exactLiteral matches its text byte for byte.
+type exactLiteral string
+
+func (l exactLiteral) index(s string) (int, int) { return strings.Index(s, string(l)), len(l) }
+
+// asciiFoldLiteral matches its lower-case ASCII text ignoring ASCII case.
 // Unlike (?i) in a regex, it does not match the Kelvin sign (U+212A) for
 // "k" or the long s (U+017F) for "s"; log text does not use them.
-type asciiFoldMatcher string
+type asciiFoldLiteral string
 
-func (m asciiFoldMatcher) findAll(s string, n int) [][2]int {
-	p := string(m)
+func (l asciiFoldLiteral) index(s string) (int, int) {
+	p := string(l)
 	first := p[0]
 	firstUpper := first
 	if first >= 'a' && first <= 'z' {
 		firstUpper = first - 32
 	}
-	var out [][2]int
-	for i := 0; i+len(p) <= len(s) && len(out) < n; {
+	for i := 0; i+len(p) <= len(s); {
 		// Jump to the next byte that can start a match.
 		j := strings.IndexByte(s[i:], first)
 		if firstUpper != first {
@@ -101,20 +133,58 @@ func (m asciiFoldMatcher) findAll(s string, n int) [][2]int {
 			}
 		}
 		if j < 0 {
-			break
+			return -1, 0
 		}
 		i += j
 		if i+len(p) > len(s) {
-			break
+			return -1, 0
 		}
 		if equalFoldASCII(s[i:i+len(p)], p) {
-			out = append(out, [2]int{i, i + len(p)})
-			i += len(p)
-		} else {
-			i++
+			return i, len(p)
+		}
+		i++
+	}
+	return -1, 0
+}
+
+// wholeWordRegex keeps the regex matches that are whole words. Go's \b only
+// knows ASCII word characters, so the check is done here instead. Matches
+// are those of FindAll, so a rejected match can hide an overlapping one.
+type wholeWordRegex struct{ m regexMatcher }
+
+func (w wholeWordRegex) findAll(s string, n int) [][2]int {
+	var out [][2]int
+	for _, r := range w.m.findAll(s, -1) {
+		if r[1] > r[0] && isWordMatch(s, r[0], r[1]) {
+			out = append(out, r)
+			if len(out) == n {
+				break
+			}
 		}
 	}
 	return out
+}
+
+// isWordChar reports whether r is part of a word: a letter (Hangul
+// included), a digit or "_".
+func isWordChar(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+// isWordMatch reports whether s[start:end] has no word character right
+// before or right after it.
+func isWordMatch(s string, start, end int) bool {
+	if start > 0 {
+		if r, _ := utf8.DecodeLastRuneInString(s[:start]); isWordChar(r) {
+			return false
+		}
+	}
+	if end < len(s) {
+		if r, _ := utf8.DecodeRuneInString(s[end:]); isWordChar(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // equalFoldASCII compares s with the lower-case ASCII string p.

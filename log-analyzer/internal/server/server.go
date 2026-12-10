@@ -78,7 +78,7 @@ func cacheKey(version uint64, ids []string, q search.Query) (string, error) {
 	slices.Sort(ids)
 	levels := slices.Clone(q.Levels)
 	slices.Sort(levels)
-	b, err := json.Marshal([]any{version, ids, levels, q.From.UnixNano(), q.To.UnixNano(), q.Text, q.Regex, q.CaseSensitive})
+	b, err := json.Marshal([]any{version, ids, levels, q.From.UnixNano(), q.To.UnixNano(), q.Text, q.Regex, q.CaseSensitive, q.WholeWord})
 	return string(b), err
 }
 
@@ -311,6 +311,7 @@ type searchRequest struct {
 	Text          string   `json:"text"`
 	Regex         bool     `json:"regex"`
 	CaseSensitive bool     `json:"caseSensitive"`
+	WholeWord     bool     `json:"wholeWord"`
 	Offset        int      `json:"offset"`
 	Limit         int      `json:"limit"`
 }
@@ -344,7 +345,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := search.Query{Text: req.Text, Regex: req.Regex, CaseSensitive: req.CaseSensitive}
+	q := search.Query{Text: req.Text, Regex: req.Regex, CaseSensitive: req.CaseSensitive, WholeWord: req.WholeWord}
 	for _, l := range req.Levels {
 		if strings.EqualFold(l, "UNKNOWN") {
 			q.Levels = append(q.Levels, parser.LevelUnknown)

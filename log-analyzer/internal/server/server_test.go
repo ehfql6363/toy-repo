@@ -277,3 +277,17 @@ func TestSearchCacheFollowsStore(t *testing.T) {
 		t.Fatalf("total after delete = %d, want 2", got)
 	}
 }
+
+func TestSearchWholeWord(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	do(t, h, uploadReq(t, upload{"a.log", []byte("DB down\nDB가 느림\ndb_pool full\n")}))
+	var res searchResponse
+	json.Unmarshal(do(t, h, searchReq(`{"text":"db","wholeWord":true}`)).Body.Bytes(), &res)
+	if res.Total != 1 || res.Hits[0].Message != "DB down" {
+		t.Errorf("whole word: %+v", res)
+	}
+	json.Unmarshal(do(t, h, searchReq(`{"text":"db"}`)).Body.Bytes(), &res)
+	if res.Total != 3 {
+		t.Errorf("substring total = %d, want 3", res.Total)
+	}
+}

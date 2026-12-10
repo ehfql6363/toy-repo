@@ -175,6 +175,7 @@ function buildQuery() {
     text: $('#text').value,
     regex: $('#regex').checked,
     caseSensitive: $('#case').checked,
+    wholeWord: $('#word').checked,
   };
 }
 
@@ -266,7 +267,7 @@ function renderHits(hits, append) {
 function setupSearch() {
   $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); runSearch(); });
   $('#more').addEventListener('click', () => runSearch(true));
-  for (const id of ['#regex', '#case', '#from', '#to']) $(id).addEventListener('change', () => runSearch());
+  for (const id of ['#regex', '#case', '#word', '#from', '#to']) $(id).addEventListener('change', () => runSearch());
   $('#clear-time').addEventListener('click', () => { $('#from').value = ''; $('#to').value = ''; runSearch(); });
   $('#reset').addEventListener('click', () => {
     $('#search-form').reset();

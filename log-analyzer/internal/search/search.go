@@ -29,6 +29,7 @@ type Query struct {
 	Text          string         // substring, or a regex when Regex is set
 	Regex         bool
 	CaseSensitive bool
+	WholeWord     bool // match only where the text is not part of a longer word
 }
 
 // Hit is one matching entry.
