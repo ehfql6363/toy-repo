@@ -29,7 +29,30 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
-async function api(path, options = {}) {
+// busy shows a spinner and text in the header until the returned function
+// is called. It waits 300 ms first, so quick requests do not flicker.
+const pending = new Map();
+function busy(text) {
+  const key = Symbol();
+  const timer = setTimeout(() => { pending.set(key, text); showBusy(); }, 300);
+  return () => { clearTimeout(timer); pending.delete(key); showBusy(); };
+}
+function showBusy() {
+  const texts = [...pending.values()];
+  $('#busy').hidden = texts.length === 0;
+  $('#busy-text').textContent = texts[texts.length - 1] || '';
+}
+
+async function api(path, options = {}, busyText = '처리 중…') {
+  const done = busy(busyText);
+  try {
+    return await request(path, options);
+  } finally {
+    done();
+  }
+}
+
+async function request(path, options) {
   const res = await fetch(path, options);
   if (res.status === 204) return null;
   let body = null;
@@ -62,7 +85,7 @@ async function upload(fileList) {
   const form = new FormData();
   for (const f of files) form.append('files', f, f.name);
   try {
-    const added = await api('/api/files', { method: 'POST', body: form });
+    const added = await api('/api/files', { method: 'POST', body: form }, '로그 분석 중…');
     setStatus(status, `${added.length}개 파일을 올렸습니다: ${added.map((f) => f.name).join(', ')}`);
     await refreshFiles();
     await runSearch();
@@ -213,7 +236,7 @@ async function runSearch(append = false) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...state.query, offset: state.shown, limit: PAGE }),
-    });
+    }, '검색 중…');
     if (seq !== state.seq) return;
     renderHits(res.hits, append);
     state.shown += res.hits.length;
@@ -290,7 +313,7 @@ async function toggleContext(tr, h) {
   tr.after(el('tr', { class: 'context' }, cell));
   tr.classList.add('open');
   try {
-    const entries = await api(`/api/files/${encodeURIComponent(h.fileId)}/context?line=${h.line}&n=10`);
+    const entries = await api(`/api/files/${encodeURIComponent(h.fileId)}/context?line=${h.line}&n=10`, {}, '앞뒤 로그 불러오는 중…');
     const table = el('table', {}, el('tbody', {}, ...entries.map((e) => {
       const row = hitRow(e, e.message);
       if (e.line === h.line) row.classList.add('current');
@@ -307,6 +330,7 @@ async function exportCSV() {
   if (!state.query) return;
   const btn = $('#export');
   btn.disabled = true;
+  const done = busy('CSV 만드는 중…');
   try {
     const res = await fetch('/api/export', {
       method: 'POST',
@@ -321,6 +345,7 @@ async function exportCSV() {
   } catch (err) {
     setStatus($('#summary'), err.message, true);
   } finally {
+    done();
     btn.disabled = false;
   }
 }
@@ -366,7 +391,7 @@ async function ask() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
       signal: ctrl.signal,
-    });
+    }, 'AI가 검색 조건을 만드는 중…');
     $('#from').value = f.from || '';
     $('#to').value = f.to || '';
     const levels = f.levels && f.levels.length ? new Set(f.levels) : null;

@@ -1,10 +1,10 @@
 package server
 
 import (
-	"fmt"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
