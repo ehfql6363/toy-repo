@@ -96,7 +96,7 @@ func TestFilterRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := fake.requests[0]
-	if fake.auth[0] != "Bearer k-123" || req["model"] != "m" || req["temperature"] != float64(0) || req["max_tokens"] != float64(300) || req["response_format"] == nil {
+	if fake.auth[0] != "Bearer k-123" || req["model"] != "m" || req["temperature"] != float64(0) || req["max_tokens"] != float64(300) || req["reasoning_effort"] != "none" || req["response_format"] == nil {
 		t.Errorf("request = %v, auth %q", req, fake.auth[0])
 	}
 	system := req["messages"].([]any)[0].(map[string]any)["content"].(string)
@@ -105,8 +105,8 @@ func TestFilterRequest(t *testing.T) {
 	}
 }
 
-func TestFilterWithoutResponseFormat(t *testing.T) {
-	// The server refuses response_format: retry without it, then never send it again.
+func TestFilterWithoutOptionalFields(t *testing.T) {
+	// The server refuses the optional fields: retry without them, then never send them again.
 	fake := &fakeServer{replies: []string{"HTTP 400", good, good}}
 	c := fake.start(t)
 	for i := 0; i < 2; i++ {
@@ -114,9 +114,12 @@ func TestFilterWithoutResponseFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	has := func(i int) bool { return fake.requests[i]["response_format"] != nil }
+	has := func(i int) bool {
+		r := fake.requests[i]
+		return r["response_format"] != nil || r["max_tokens"] != nil || r["reasoning_effort"] != nil
+	}
 	if len(fake.requests) != 3 || !has(0) || has(1) || has(2) {
-		t.Errorf("response_format sent: %v %v %v", has(0), has(1), has(2))
+		t.Errorf("optional fields sent: %v %v %v", has(0), has(1), has(2))
 	}
 	if fake.auth[0] != "" {
 		t.Errorf("auth header sent without a key: %q", fake.auth[0])

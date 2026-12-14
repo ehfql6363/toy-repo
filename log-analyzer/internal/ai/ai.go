@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -46,7 +47,7 @@ type Client struct {
 	APIKey  string // sent as a Bearer token when set
 	HTTP    *http.Client
 
-	noSchema atomic.Bool // the server refused response_format once; stop sending it
+	basic atomic.Bool // the server refused the optional fields once; stop sending them
 }
 
 // ErrNotUnderstood means the model gave no valid filter, even when asked again.
@@ -100,21 +101,29 @@ var schema = json.RawMessage(`{
 }`)
 
 // chat sends one chat completion request and returns the reply text.
-// It sends a JSON schema in response_format; a server that refuses it gets
-// the request again without it, and never gets it again.
+// It also sends optional fields that not every server knows; a server that
+// refuses them gets the request again without them, and never gets them again.
 func (c *Client) chat(ctx context.Context, msgs []message) (string, error) {
-	// max_tokens: the filter JSON is ~100 tokens; the cap stops a rambling model from holding a CPU for minutes.
-	req := map[string]any{"model": c.Model, "messages": msgs, "temperature": 0, "stream": false, "max_tokens": 300}
-	if !c.noSchema.Load() {
-		req["response_format"] = map[string]any{
+	req := map[string]any{"model": c.Model, "messages": msgs, "temperature": 0, "stream": false}
+	optional := map[string]any{
+		"response_format": map[string]any{
 			"type":        "json_schema",
 			"json_schema": map[string]any{"name": "log_filter", "strict": true, "schema": schema},
-		}
+		},
+		// The filter JSON is ~100 tokens; the cap stops a rambling model from holding a CPU for minutes.
+		"max_tokens": 300,
+		// Thinking adds no value to a short JSON answer and takes minutes on a CPU-only PC.
+		"reasoning_effort": "none",
+	}
+	if !c.basic.Load() {
+		maps.Copy(req, optional)
 	}
 	text, status, err := c.post(ctx, req)
-	if err != nil && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && req["response_format"] != nil {
-		c.noSchema.Store(true)
-		delete(req, "response_format")
+	if err != nil && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && !c.basic.Load() {
+		c.basic.Store(true)
+		for k := range optional {
+			delete(req, k)
+		}
 		text, _, err = c.post(ctx, req)
 	}
 	return text, err

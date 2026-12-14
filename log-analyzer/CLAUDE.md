@@ -38,7 +38,7 @@ go test -run=^$ -fuzz=FuzzWholeWord -fuzztime=30s ./internal/search
 go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .
-./log-analyzer -ai-model qwen3:4b                # with local Ollama
+./log-analyzer -ai-model qwen2.5:3b              # with local Ollama (thinking is turned off per request)
 LOG_ANALYZER_AI_KEY=... ./log-analyzer -ai-url https://ai.example.local/v1 -ai-model <model>
 ```
 
