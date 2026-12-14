@@ -15,6 +15,7 @@ const state = {
   shown: 0,
   seq: 0,              // drops responses that a newer search has overtaken
   ai: false,           // server has a model configured
+  askCtrl: null,       // aborts the running AI request
 };
 
 function el(tag, attrs = {}, ...children) {
@@ -291,13 +292,21 @@ async function ask() {
   const question = $('#question').value.trim();
   const status = $('#ask-status');
   if (!question) return setStatus(status, '상황을 입력하세요', true);
-  $('#ask-btn').disabled = true;
-  setStatus(status, 'AI가 검색 조건을 만드는 중… (CPU에서는 1분 넘게 걸릴 수 있습니다)');
+
+  const ctrl = new AbortController();
+  state.askCtrl = ctrl;
+  $('#ask-btn').hidden = true;
+  $('#ask-cancel').hidden = false;
+  const started = Date.now();
+  const tick = () => setStatus(status, `AI가 검색 조건을 만드는 중… ${Math.round((Date.now() - started) / 1000)}초`);
+  tick();
+  const timer = setInterval(tick, 1000);
   try {
     const f = await api('/api/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ question }),
+      signal: ctrl.signal,
     });
     $('#from').value = f.from || '';
     $('#to').value = f.to || '';
@@ -307,22 +316,42 @@ async function ask() {
     $('#regex').checked = true;
     $('#case').checked = false;
     $('#word').checked = false;
-    setStatus(status, '검색 조건을 채웠습니다. 아래에서 확인하고 고칠 수 있습니다');
+    setStatus(status, describeFilter(f));
     runSearch();
   } catch (err) {
-    setStatus(status, err.message, true);
+    setStatus(status, err.name === 'AbortError' ? '취소했습니다' : err.message, err.name !== 'AbortError');
   } finally {
-    $('#ask-btn').disabled = false;
+    clearInterval(timer);
+    state.askCtrl = null;
+    $('#ask-btn').hidden = false;
+    $('#ask-cancel').hidden = true;
   }
+}
+
+// describeFilter says in one line what the AI put in the form.
+function describeFilter(f) {
+  const parts = [];
+  const t = (v) => v.replace('T', ' ');
+  if (f.from || f.to) parts.push(`시간 ${f.from ? t(f.from) : '처음'} ~ ${f.to ? t(f.to) : '끝'}`);
+  if (f.levels && f.levels.length) parts.push(`레벨 ${f.levels.join(', ')}`);
+  if (f.keywords && f.keywords.length) parts.push(`검색어 ${f.keywords.join(', ')}`);
+  let msg = `AI가 채운 조건: ${parts.join(' · ') || '없음'}. 아래에서 고칠 수 있습니다`;
+  if (f.dropped && f.dropped.length) msg += ` (로그에 없어 뺀 검색어: ${f.dropped.join(', ')})`;
+  return msg;
 }
 
 function setupAsk() {
   $('#ask-form').addEventListener('submit', (e) => { e.preventDefault(); ask(); });
+  $('#ask-cancel').addEventListener('click', () => state.askCtrl && state.askCtrl.abort());
+  $('#question').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ask(); }
+  });
   api('/api/ai').then((s) => {
     if (!s.enabled) return;
     state.ai = true;
     $('#ask-section').hidden = !state.files.length;
-    $('#ask-btn').title = `모델: ${s.model}`;
+    $('#ask-model').textContent = `모델: ${s.model}`;
+    if (s.problem) setStatus($('#ask-status'), s.problem, true);
   }).catch(() => { /* AI is optional */ });
 }
 

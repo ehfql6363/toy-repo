@@ -3,6 +3,7 @@ package server
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -454,8 +455,36 @@ func (s *server) aiStatus(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"enabled": s.cfg.AI != nil}
 	if s.cfg.AI != nil {
 		out["model"] = s.cfg.AI.Model
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		if err := s.cfg.AI.Check(ctx); err != nil {
+			_, out["problem"] = s.aiError(err)
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// aiError turns an AI client error into a status and a Korean message
+// that says what to do. It never includes the API key: the client's
+// errors carry none.
+func (s *server) aiError(err error) (int, string) {
+	model, url := s.cfg.AI.Model, s.cfg.AI.BaseURL
+	var se *ai.StatusError
+	switch {
+	case errors.Is(err, ai.ErrNotUnderstood):
+		return http.StatusUnprocessableEntity, "AI가 검색 조건을 만들지 못했습니다. 시간·증상을 넣어 다르게 표현해 보세요"
+	case errors.Is(err, context.Canceled):
+		return 499, "취소했습니다"
+	case errors.Is(err, ai.ErrUnreachable):
+		return http.StatusBadGateway, fmt.Sprintf("AI 서버(%s)에 연결할 수 없습니다. Ollama라면 'ollama serve'가 실행 중인지 확인하세요", url)
+	case errors.Is(err, ai.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "AI 응답이 너무 오래 걸립니다. 더 작은 모델을 쓰거나 잠시 후 다시 시도하세요"
+	case errors.Is(err, ai.ErrModelMissing), errors.As(err, &se) && se.Code == http.StatusNotFound:
+		return http.StatusBadGateway, fmt.Sprintf("모델 '%s'이(가) 설치되어 있지 않습니다. Ollama라면 'ollama pull %s'로 받으세요", model, model)
+	case errors.As(err, &se) && (se.Code == http.StatusUnauthorized || se.Code == http.StatusForbidden):
+		return http.StatusBadGateway, "AI 서버가 인증을 거부했습니다. 환경변수 LOG_ANALYZER_AI_KEY의 API 키를 확인하세요"
+	}
+	return http.StatusBadGateway, "AI 호출 실패: " + err.Error()
 }
 
 type askResponse struct {
@@ -492,12 +521,9 @@ func (s *server) ask(w http.ResponseWriter, r *http.Request) {
 		files = append(files, ai.FileRange{Name: f.Name, First: s.formatTime(f.First), Last: s.formatTime(f.Last)})
 	}
 	f, err := s.cfg.AI.Filter(r.Context(), req.Question, time.Now().In(s.cfg.Loc), files)
-	if errors.Is(err, ai.ErrNotUnderstood) {
-		writeError(w, http.StatusUnprocessableEntity, "AI가 검색 조건을 만들지 못했습니다. 다르게 표현해 보세요")
-		return
-	}
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "AI 호출 실패: "+err.Error())
+		code, msg := s.aiError(err)
+		writeError(w, code, msg)
 		return
 	}
 

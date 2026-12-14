@@ -35,11 +35,14 @@
   <section id="ask-section" hidden>
     <h2>상황으로 찾기 (AI)</h2>
     <form id="ask-form">
-      <textarea id="question" rows="2" maxlength="1000" placeholder="예: 어제 밤 11시쯤 결제가 실패했어요"></textarea>
+      <textarea id="question" rows="2" maxlength="1000" aria-label="상황 설명" placeholder="예: 어제 밤 11시쯤 결제가 실패했어요 · 10분 전에 서버가 죽었어 · 주문 API가 느려요 (Ctrl+Enter)"></textarea>
       <div class="row">
         <button type="submit" id="ask-btn">AI로 찾기</button>
+        <button type="button" id="ask-cancel" hidden>취소</button>
         <span id="ask-status" role="status"></span>
+        <span id="ask-model" class="muted"></span>
       </div>
+      <p class="muted">AI에는 질문과 파일별 시간 범위만 보냅니다. 로그 내용은 보내지 않습니다.</p>
     </form>
   </section>
 

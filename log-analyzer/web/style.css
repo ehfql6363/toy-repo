@@ -55,3 +55,5 @@ mark { background: var(--mark); color: inherit; }
 
 #summary { margin-bottom: 8px; }
 #more { margin-top: 10px; }
+.muted { color: var(--muted); font-size: 12px; }
+#ask-model { margin-left: auto; }

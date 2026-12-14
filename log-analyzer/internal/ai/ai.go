@@ -14,6 +14,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,80 @@ type Client struct {
 
 // minWindow is the narrowest time window a filter keeps.
 const minWindow = 20 * time.Minute
+
+// ErrUnreachable means no AI server answered at BaseURL.
+var ErrUnreachable = errors.New("AI server unreachable")
+
+// ErrTimeout means the AI server took longer than the HTTP client allows.
+var ErrTimeout = errors.New("AI server timed out")
+
+// ErrModelMissing means the server lists its models and Model is not one.
+var ErrModelMissing = errors.New("model not installed")
+
+func transportError(ctx context.Context, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case os.IsTimeout(err):
+		return ErrTimeout
+	}
+	return fmt.Errorf("%w: %v", ErrUnreachable, err)
+}
+
+// Check asks the server for its model list. It returns nil when the model
+// is listed, or when the server has no list to ask (some gateways).
+func (c *Client) Check(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/models", nil)
+	if err != nil {
+		return err
+	}
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return transportError(ctx, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return &StatusError{resp.StatusCode, firstLine(string(raw))}
+	default:
+		return nil
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &list) != nil || len(list.Data) == 0 {
+		return nil
+	}
+	for _, m := range list.Data {
+		// Ollama lists "qwen2.5:3b"; a bare "qwen2.5" means ":latest".
+		if m.ID == c.Model || m.ID == c.Model+":latest" {
+			return nil
+		}
+	}
+	return ErrModelMissing
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return http.DefaultClient
+}
+
+// StatusError is a non-200 answer from the AI server.
+type StatusError struct {
+	Code int
+	Body string // first line, at most 200 bytes
+}
+
+func (e *StatusError) Error() string { return fmt.Sprintf("AI server answered %d: %s", e.Code, e.Body) }
 
 // ErrNotUnderstood means the model gave no valid filter, even when asked again.
 var ErrNotUnderstood = errors.New("the AI answer was not a valid search filter")
@@ -168,13 +243,9 @@ func (c *Client) post(ctx context.Context, body map[string]any) (string, int, er
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
-	httpClient := c.HTTP
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
-	resp, err := httpClient.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("AI server unreachable: %w", err)
+		return "", 0, transportError(ctx, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -182,7 +253,7 @@ func (c *Client) post(ctx context.Context, body map[string]any) (string, int, er
 		return "", resp.StatusCode, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode, fmt.Errorf("AI server answered %d: %s", resp.StatusCode, firstLine(string(raw)))
+		return "", resp.StatusCode, &StatusError{resp.StatusCode, firstLine(string(raw))}
 	}
 	var out struct {
 		Choices []struct {

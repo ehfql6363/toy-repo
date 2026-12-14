@@ -159,3 +159,31 @@ func TestFilterRulesOverrideModelTime(t *testing.T) {
 		t.Errorf("got %+v, %v", got, err)
 	}
 }
+
+func TestCheck(t *testing.T) {
+	for _, c := range []struct {
+		name, body string
+		code       int
+		want       error
+	}{
+		{"listed", `{"data":[{"id":"m:latest"}]}`, 200, nil},
+		{"missing", `{"data":[{"id":"other"}]}`, 200, ErrModelMissing},
+		{"no list", `not found`, 404, nil},
+		{"bad key", `denied`, 401, &StatusError{}},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(c.code)
+			w.Write([]byte(c.body))
+		}))
+		err := (&Client{BaseURL: srv.URL, Model: "m"}).Check(context.Background())
+		var se *StatusError
+		if ok := (c.want == nil && err == nil) || (c.want == ErrModelMissing && errors.Is(err, ErrModelMissing)) ||
+			(c.code == 401 && errors.As(err, &se) && se.Code == 401); !ok {
+			t.Errorf("%s: err = %v", c.name, err)
+		}
+		srv.Close()
+		if err := (&Client{BaseURL: srv.URL, Model: "m"}).Check(context.Background()); !errors.Is(err, ErrUnreachable) {
+			t.Errorf("closed server: err = %v", err)
+		}
+	}
+}

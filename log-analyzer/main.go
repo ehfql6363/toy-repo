@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"fmt"
@@ -61,6 +62,12 @@ func main() {
 		// The key comes from the environment so it does not show in the process list.
 		aiClient = &ai.Client{BaseURL: *aiURL, Model: *aiModel, APIKey: os.Getenv("LOG_ANALYZER_AI_KEY"), HTTP: &http.Client{Timeout: 3 * time.Minute}}
 		fmt.Printf("AI: %s (%s)\n", *aiModel, *aiURL)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := aiClient.Check(ctx); err != nil {
+			// Not fatal: Ollama may start after us. The UI shows the same problem.
+			fmt.Fprintf(os.Stderr, "경고: AI 확인 실패: %v\n", err)
+		}
+		cancel()
 	}
 	handler := server.New(server.Config{
 		MaxUploadBytes: *maxUploadMB << 20,

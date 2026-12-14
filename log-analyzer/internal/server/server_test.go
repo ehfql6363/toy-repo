@@ -424,3 +424,31 @@ func TestAsk(t *testing.T) {
 		t.Errorf("long question: status %d", rec.Code)
 	}
 }
+
+func TestAskErrorsAreKorean(t *testing.T) {
+	missing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error":"model not found"}`))
+	}))
+	defer missing.Close()
+	gone := httptest.NewServer(nil)
+	gone.Close()
+
+	for _, c := range []struct{ url, want string }{
+		{missing.URL, "ollama pull m"},
+		{gone.URL, "연결할 수 없습니다"},
+	} {
+		h := New(Config{MaxUploadBytes: 1 << 20, Loc: time.UTC, AI: &ai.Client{BaseURL: c.url, Model: "m", APIKey: "secret-key"}}, store.New(), fstest.MapFS{})
+		req := httptest.NewRequest("POST", "/api/ask", strings.NewReader(`{"question":"결제 실패"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := do(t, h, req)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), c.want) || strings.Contains(rec.Body.String(), "secret-key") {
+			t.Errorf("%s: %d %s", c.url, rec.Code, rec.Body)
+		}
+		st := do(t, h, httptest.NewRequest("GET", "/api/ai", nil)).Body.String()
+		// A server without a model list (404 here) cannot be checked up front.
+		if (c.url == gone.URL && !strings.Contains(st, c.want)) || strings.Contains(st, "secret-key") {
+			t.Errorf("status %s: %s", c.url, st)
+		}
+	}
+}
