@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -450,5 +451,56 @@ func TestAskErrorsAreKorean(t *testing.T) {
 		if (c.url == gone.URL && !strings.Contains(st, c.want)) || strings.Contains(st, "secret-key") {
 			t.Errorf("status %s: %s", c.url, st)
 		}
+	}
+}
+
+func TestExportCSV(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	do(t, h, uploadReq(t, upload{"a.log", []byte("2026-12-10 06:00:00 INFO 시작\n2026-12-10 06:00:02 ERROR =HYPERLINK(\"x\") 실패\n")}))
+	req := httptest.NewRequest("POST", "/api/export", strings.NewReader(`{"levels":["ERROR"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := do(t, h, req)
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.HasPrefix(body, "\uFEFF시각,레벨,파일,줄,메시지\n") || strings.Count(body, "\n") != 2 {
+		t.Fatalf("export: %d %q", rec.Code, body)
+	}
+	if !strings.Contains(body, `2026-12-10 06:00:02.000,ERROR,a.log,2,"ERROR =HYPERLINK(""x"") 실패"`) {
+		t.Errorf("row: %q", body)
+	}
+	if cell("=1+1") != "'=1+1" || cell("-x") != "'-x" || cell("ok") != "ok" {
+		t.Error("cell does not neutralize formulas")
+	}
+}
+
+func TestContext(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	var lines strings.Builder
+	for i := 1; i <= 30; i++ {
+		fmt.Fprintf(&lines, "2026-12-10 06:00:%02d INFO line %d\n", i, i)
+	}
+	rec := do(t, h, uploadReq(t, upload{"a.log", []byte(lines.String())}))
+	var files []fileJSON
+	json.Unmarshal(rec.Body.Bytes(), &files)
+	id := files[0].ID
+
+	get := func(q string) *httptest.ResponseRecorder {
+		return do(t, h, httptest.NewRequest("GET", "/api/files/"+id+"/context?"+q, nil))
+	}
+	var got []hitJSON
+	json.Unmarshal(get("line=15&n=3").Body.Bytes(), &got)
+	if len(got) != 7 || got[0].Line != 12 || got[6].Line != 18 {
+		t.Errorf("middle: %+v", got)
+	}
+	json.Unmarshal(get("line=1").Body.Bytes(), &got)
+	if len(got) != 11 || got[0].Line != 1 {
+		t.Errorf("start: %d entries", len(got))
+	}
+	for q, want := range map[string]int{"line=99": 404, "line=x": 400, "line=1&n=999": 400} {
+		if rec := get(q); rec.Code != want {
+			t.Errorf("%s: %d", q, rec.Code)
+		}
+	}
+	if rec := do(t, h, httptest.NewRequest("GET", "/api/files/nope/context?line=1", nil)); rec.Code != 404 {
+		t.Errorf("missing file: %d", rec.Code)
 	}
 }

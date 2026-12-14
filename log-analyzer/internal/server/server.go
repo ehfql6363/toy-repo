@@ -4,6 +4,7 @@ package server
 import (
 	"compress/gzip"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +105,8 @@ func New(cfg Config, st *store.Store, static fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/files", s.uploadFiles)
 	mux.HandleFunc("DELETE /api/files/{id}", s.deleteFile)
 	mux.HandleFunc("POST /api/search", s.search)
+	mux.HandleFunc("POST /api/export", s.export)
+	mux.HandleFunc("GET /api/files/{id}/context", s.context)
 	mux.HandleFunc("GET /api/ai", s.aiStatus)
 	mux.HandleFunc("POST /api/ask", s.ask)
 	mux.Handle("GET /", http.FileServerFS(static))
@@ -396,19 +401,20 @@ type searchResponse struct {
 	LevelCounts map[string]int `json:"levelCounts"`
 }
 
-func (s *server) search(w http.ResponseWriter, r *http.Request) {
+// readSearch decodes a search request and builds its query. On a bad
+// request it writes the error and returns ok false.
+func (s *server) readSearch(w http.ResponseWriter, r *http.Request) (req searchRequest, q search.Query, ok bool) {
 	// Requiring JSON also means a cross-site form cannot send this request.
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "Content-Type은 application/json이어야 합니다")
-		return
+		return req, q, false
 	}
-	var req searchRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "요청 형식이 잘못되었습니다: "+err.Error())
-		return
+		return req, q, false
 	}
 
-	q := search.Query{Text: req.Text, Regex: req.Regex, CaseSensitive: req.CaseSensitive, WholeWord: req.WholeWord}
+	q = search.Query{Text: req.Text, Regex: req.Regex, CaseSensitive: req.CaseSensitive, WholeWord: req.WholeWord}
 	for _, l := range req.Levels {
 		if strings.EqualFold(l, "UNKNOWN") {
 			q.Levels = append(q.Levels, parser.LevelUnknown)
@@ -419,10 +425,18 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if q.From, err = s.parseInputTime(req.From, false); err != nil {
 		writeError(w, http.StatusBadRequest, "시작 시각 형식이 잘못되었습니다")
-		return
+		return req, q, false
 	}
 	if q.To, err = s.parseInputTime(req.To, true); err != nil {
 		writeError(w, http.StatusBadRequest, "종료 시각 형식이 잘못되었습니다")
+		return req, q, false
+	}
+	return req, q, true
+}
+
+func (s *server) search(w http.ResponseWriter, r *http.Request) {
+	req, q, ok := s.readSearch(w, r)
+	if !ok {
 		return
 	}
 	limit := req.Limit
@@ -615,4 +629,72 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// export writes every hit of a search as CSV that Excel opens correctly.
+func (s *server) export(w http.ResponseWriter, r *http.Request) {
+	req, q, ok := s.readSearch(w, r)
+	if !ok {
+		return
+	}
+	res, err := s.cache.run(s.store, req.Files, q)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "검색어 오류: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="log-search.csv"`)
+	w.Write([]byte("\uFEFF")) // BOM: Excel reads UTF-8 (Korean) only with it
+	cw := csv.NewWriter(w)
+	cw.Write([]string{"시각", "레벨", "파일", "줄", "메시지"})
+	for _, h := range res.Hits {
+		cw.Write([]string{s.formatTime(h.Entry.Time), levelName(h.Entry.Level), cell(h.SourceName), strconv.Itoa(h.Entry.Line), cell(h.Entry.Message)})
+	}
+	cw.Flush()
+}
+
+// cell keeps a spreadsheet from running a log line as a formula
+// (CSV injection): a leading =, +, -, @, tab or CR gets a quote.
+func cell(v string) string {
+	if v != "" && strings.ContainsRune("=+-@\t\r", rune(v[0])) {
+		return "'" + v
+	}
+	return v
+}
+
+const maxContext = 200
+
+// context returns the entries around a line of one file, so the user can
+// see what happened before and after a hit.
+func (s *server) context(w http.ResponseWriter, r *http.Request) {
+	sources, _ := s.store.Sources([]string{r.PathValue("id")})
+	if len(sources) == 0 {
+		writeError(w, http.StatusNotFound, "파일이 없습니다")
+		return
+	}
+	line, err := strconv.Atoi(r.URL.Query().Get("line"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "line이 잘못되었습니다")
+		return
+	}
+	n := 10
+	if v := r.URL.Query().Get("n"); v != "" {
+		if n, err = strconv.Atoi(v); err != nil || n < 0 || n > maxContext {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("n은 0~%d이어야 합니다", maxContext))
+			return
+		}
+	}
+	src := sources[0]
+	entries := src.Entries
+	// Entries are in file order, so Line grows; find the entry holding line.
+	i := sort.Search(len(entries), func(i int) bool { return entries[i].Line > line }) - 1
+	if i < 0 || entries[i].Line != line {
+		writeError(w, http.StatusNotFound, "그 줄에서 시작하는 항목이 없습니다")
+		return
+	}
+	out := make([]hitJSON, 0, 2*n+1)
+	for _, e := range entries[max(i-n, 0):min(i+n+1, len(entries))] {
+		out = append(out, hitJSON{FileID: src.ID, File: src.Name, Line: e.Line, Time: s.formatTime(e.Time), Level: levelName(e.Level), Message: e.Message, Highlights: [][2]int{}})
+	}
+	writeJSON(w, http.StatusOK, out)
 }

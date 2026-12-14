@@ -69,7 +69,11 @@
   </section>
 
   <section id="results-section" hidden>
-    <div id="summary" role="status"></div>
+    <div class="row">
+      <div id="summary" role="status"></div>
+      <button type="button" id="export" hidden>CSV로 저장</button>
+    </div>
+    <p class="muted">행을 누르면 그 앞뒤 로그를 볼 수 있습니다.</p>
     <table id="results">
       <thead><tr><th>시각</th><th>레벨</th><th>위치</th><th>메시지</th></tr></thead>
       <tbody></tbody>

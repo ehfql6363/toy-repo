@@ -222,6 +222,7 @@ async function runSearch(append = false) {
       ? '일치하는 로그가 없습니다'
       : `${res.total.toLocaleString()}건 중 ${state.shown.toLocaleString()}건 표시`);
     $('#more').hidden = state.shown >= res.total;
+    $('#export').hidden = res.total === 0;
   } catch (err) {
     if (seq !== state.seq) return;
     setStatus(summary, err.message, true);
@@ -232,6 +233,7 @@ async function runSearch(append = false) {
 
 function showEmpty(message) {
   state.seq++;
+  $('#export').hidden = true;
   state.query = null;
   for (const l of LEVELS) $(`#count-${l}`).textContent = '';
   setStatus($('#summary'), message, true);
@@ -257,19 +259,76 @@ function renderHits(hits, append) {
   if (!append) tbody.replaceChildren();
   const rows = document.createDocumentFragment();
   for (const h of hits) {
-    rows.append(el('tr', {},
-      el('td', { class: 'time' }, h.time || '—'),
-      el('td', {}, el('span', { class: `lvl lvl-${h.level}` }, LEVEL_LABEL[h.level] || h.level)),
-      el('td', { class: 'where', title: h.file }, `${h.file}:${h.line}`),
-      el('td', { class: 'msg' }, highlight(h.message, h.highlights)),
-    ));
+    const tr = hitRow(h, highlight(h.message, h.highlights));
+    tr.classList.add('hit');
+    tr.tabIndex = 0;
+    tr.title = '앞뒤 로그 보기';
+    tr.addEventListener('click', () => toggleContext(tr, h));
+    tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') toggleContext(tr, h); });
+    rows.append(tr);
   }
   tbody.append(rows);
+}
+
+function hitRow(h, message) {
+  return el('tr', {},
+    el('td', { class: 'time' }, h.time || '—'),
+    el('td', {}, el('span', { class: `lvl lvl-${h.level}` }, LEVEL_LABEL[h.level] || h.level)),
+    el('td', { class: 'where', title: h.file }, `${h.file}:${h.line}`),
+    el('td', { class: 'msg' }, message));
+}
+
+// toggleContext shows the entries before and after a hit, from its own file, under its row.
+async function toggleContext(tr, h) {
+  const next = tr.nextElementSibling;
+  if (next && next.classList.contains('context')) {
+    next.remove();
+    tr.classList.remove('open');
+    return;
+  }
+  const cell = el('td', { colSpan: 4 }, '불러오는 중…');
+  tr.after(el('tr', { class: 'context' }, cell));
+  tr.classList.add('open');
+  try {
+    const entries = await api(`/api/files/${encodeURIComponent(h.fileId)}/context?line=${h.line}&n=10`);
+    const table = el('table', {}, el('tbody', {}, ...entries.map((e) => {
+      const row = hitRow(e, e.message);
+      if (e.line === h.line) row.classList.add('current');
+      return row;
+    })));
+    cell.replaceChildren(table);
+  } catch (err) {
+    cell.replaceChildren(el('span', { class: 'error' }, err.message));
+  }
+}
+
+// exportCSV downloads every hit of the last search, not only the rows shown.
+async function exportCSV() {
+  if (!state.query) return;
+  const btn = $('#export');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state.query),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || `저장 실패 (${res.status})`);
+    const url = URL.createObjectURL(await res.blob());
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+    el('a', { href: url, download: `log-search-${stamp}.csv` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    setStatus($('#summary'), err.message, true);
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function setupSearch() {
   $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); runSearch(); });
   $('#more').addEventListener('click', () => runSearch(true));
+  $('#export').addEventListener('click', exportCSV);
   for (const id of ['#regex', '#case', '#word', '#from', '#to']) $(id).addEventListener('change', () => runSearch());
   $('#clear-time').addEventListener('click', () => { $('#from').value = ''; $('#to').value = ''; runSearch(); });
   $('#reset').addEventListener('click', () => {
