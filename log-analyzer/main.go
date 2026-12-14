@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -22,15 +24,24 @@ import (
 //go:embed web
 var webFiles embed.FS
 
+// version is set at build time: go build -ldflags "-X main.version=1.2.3".
+var version = "dev"
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address; keep a loopback address unless others must reach it")
 	maxUploadMB := flag.Int64("max-upload-mb", 1024, "largest upload request as sent (compressed), in MB")
 	maxMemoryMB := flag.Int64("max-memory-mb", 2048, "estimated memory for all loaded logs, in MB; 0 means no limit")
 	allowHosts := flag.String("allow-host", "", "extra comma-separated host names to accept in the Host header")
 	aiURL := flag.String("ai-url", "http://127.0.0.1:11434/v1", "OpenAI-compatible API base URL: local Ollama or a company AI gateway")
-	aiModel := flag.String("ai-model", "", "chat model for \"describe the situation\" search, e.g. qwen3:4b; empty turns it off. The API key, if any, is read from LOG_ANALYZER_AI_KEY")
+	aiModel := flag.String("ai-model", "", "chat model for \"describe the situation\" search, e.g. qwen2.5:3b; empty turns it off. The API key, if any, is read from LOG_ANALYZER_AI_KEY")
+	open := flag.Bool("open", true, "open the UI in the default browser after start")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	tz := flag.String("tz", "", "IANA time zone for timestamps without a zone, e.g. Asia/Seoul (default: system zone)")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("log-analyzer", version)
+		return
+	}
 
 	loc := time.Local
 	if *tz != "" {
@@ -86,8 +97,37 @@ func main() {
 	if shown == "" || shown == "0.0.0.0" || shown == "::" {
 		shown = "localhost"
 	}
-	fmt.Printf("로그 분석기: http://%s/ (중지: Ctrl+C)\n", net.JoinHostPort(shown, port))
-	log.Fatal(srv.ListenAndServe())
+	url := "http://" + net.JoinHostPort(shown, port) + "/"
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s 에서 시작하지 못했습니다: %v\n", *addr, err)
+		fmt.Fprintf(os.Stderr, "이미 실행 중이면 브라우저에서 %s 를 여세요. 다른 프로그램이 쓰는 포트라면 -addr 127.0.0.1:8090 처럼 바꾸세요.\n", url)
+		os.Exit(1)
+	}
+	fmt.Printf("로그 분석기 %s: %s (중지: Ctrl+C 또는 이 창 닫기)\n", version, url)
+	if *open {
+		openBrowser(url)
+	}
+	log.Fatal(srv.Serve(ln))
+}
+
+// openBrowser opens url in the default browser. Failure only matters to
+// the user, who can still type the printed address.
+func openBrowser(url string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "브라우저를 열지 못했습니다. 직접 %s 를 여세요\n", url)
+		return
+	}
+	go cmd.Wait() // reap the child
 }
 
 // exposedHosts returns the host names to accept besides localhost when the

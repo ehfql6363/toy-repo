@@ -25,6 +25,9 @@ internal/store/      in-memory store of uploaded files
 internal/ai/         OpenAI-compatible client: situation text -> search filter
 internal/server/     HTTP API and security middleware
 web/                 static UI (vanilla HTML/CSS/JS, no build step)
+packaging/           launchers copied into release zips (start.bat, start-with-ai.sh, ...)
+build.sh             release zips for Windows, macOS, Linux into dist/
+README.md            end-user guide in Korean; ships in every zip
 ```
 
 ## Commands
@@ -39,6 +42,7 @@ go test -run=^$ -fuzz=FuzzWholeWord -fuzztime=30s ./internal/search
 go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .
+./build.sh 0.1.0                                # release zips in dist/
 ./log-analyzer -ai-model qwen2.5:3b              # with local Ollama (thinking is turned off per request)
 LOG_ANALYZER_AI_KEY=... ./log-analyzer -ai-url https://ai.example.local/v1 -ai-model <model>
 ```
@@ -51,3 +55,5 @@ LOG_ANALYZER_AI_KEY=... ./log-analyzer -ai-url https://ai.example.local/v1 -ai-m
 - Each scanner or literal matcher has a reference regex in its `_test.go` file and a fuzz test that compares the two. When you change one, change its reference and run the fuzz test.
 - In the UI, put log text into the DOM with `textContent` only, never `innerHTML`: log lines are untrusted input.
 - UI text is Korean.
+- README.md is for end users, not developers: keep it in Korean and update it when a flag, a message or a supported format changes.
+- Launcher scripts in `packaging/` stay ASCII-only: cmd.exe misreads UTF-8 batch files.
