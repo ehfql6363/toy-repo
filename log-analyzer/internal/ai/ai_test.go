@@ -96,7 +96,7 @@ func TestFilterRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := fake.requests[0]
-	if fake.auth[0] != "Bearer k-123" || req["model"] != "m" || req["temperature"] != float64(0) || req["response_format"] == nil {
+	if fake.auth[0] != "Bearer k-123" || req["model"] != "m" || req["temperature"] != float64(0) || req["max_tokens"] != float64(300) || req["response_format"] == nil {
 		t.Errorf("request = %v, auth %q", req, fake.auth[0])
 	}
 	system := req["messages"].([]any)[0].(map[string]any)["content"].(string)

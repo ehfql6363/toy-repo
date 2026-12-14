@@ -103,7 +103,8 @@ var schema = json.RawMessage(`{
 // It sends a JSON schema in response_format; a server that refuses it gets
 // the request again without it, and never gets it again.
 func (c *Client) chat(ctx context.Context, msgs []message) (string, error) {
-	req := map[string]any{"model": c.Model, "messages": msgs, "temperature": 0, "stream": false}
+	// max_tokens: the filter JSON is ~100 tokens; the cap stops a rambling model from holding a CPU for minutes.
+	req := map[string]any{"model": c.Model, "messages": msgs, "temperature": 0, "stream": false, "max_tokens": 300}
 	if !c.noSchema.Load() {
 		req["response_format"] = map[string]any{
 			"type":        "json_schema",
