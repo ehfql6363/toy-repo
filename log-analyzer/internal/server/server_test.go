@@ -401,11 +401,21 @@ func TestAsk(t *testing.T) {
 	}
 
 	h := New(Config{MaxUploadBytes: 1 << 20, Loc: time.UTC, AI: &ai.Client{BaseURL: fakeAI.URL, Model: "m"}}, store.New(), fstest.MapFS{})
-	rec := ask(h, `{"question":"어제 밤 11시쯤 결제 실패"}`)
+	rec := ask(h, `{"question":"지난 금요일 결제 실패"}`)
 	var got askResponse
 	json.Unmarshal(rec.Body.Bytes(), &got)
 	if rec.Code != http.StatusOK || got.From != "2026-12-13T22:50:00" || got.Text != `결제|a\.b` || got.Levels[0] != "ERROR" {
 		t.Errorf("ask: status %d, %+v", rec.Code, got)
+	}
+
+	// With logs loaded, keywords no log has are dropped.
+	st := store.New()
+	st.Add(store.NewFile("x.log", 1, 1, []parser.Entry{{Line: 1, Message: "open a.b failed"}}))
+	h2 := New(Config{MaxUploadBytes: 1 << 20, Loc: time.UTC, AI: &ai.Client{BaseURL: fakeAI.URL, Model: "m"}}, st, fstest.MapFS{})
+	got = askResponse{}
+	json.Unmarshal(ask(h2, `{"question":"q"}`).Body.Bytes(), &got)
+	if got.Text != `a\.b` || len(got.Dropped) != 1 || got.Dropped[0] != "결제" {
+		t.Errorf("grounded ask: %+v", got)
 	}
 	if rec := ask(h, `{"question":"  "}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("blank question: status %d", rec.Code)

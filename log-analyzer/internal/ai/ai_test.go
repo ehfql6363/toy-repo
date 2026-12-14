@@ -71,7 +71,7 @@ func TestFilter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeServer{replies: tt.replies}
-			got, err := fake.start(t).Filter(context.Background(), "어제 밤 11시쯤 결제 실패", now, []FileRange{{"app.log", "2026-12-13 00:00:00.000", "2026-12-14 09:00:00.000"}})
+			got, err := fake.start(t).Filter(context.Background(), "지난 금요일 결제가 실패해요", now, []FileRange{{"app.log", "2026-12-13 00:00:00.000", "2026-12-14 09:00:00.000"}})
 			if tt.wantErr != nil {
 				if err == nil || (errors.Is(tt.wantErr, ErrNotUnderstood) && !errors.Is(err, ErrNotUnderstood)) {
 					t.Fatalf("err = %v, want %v", err, tt.wantErr)
@@ -132,5 +132,30 @@ func TestParseFilterRejectsReversedRange(t *testing.T) {
 	}
 	if _, err := parseFilter(`{"from":"","to":"","levels":[],"keywords":[]}`); err == nil {
 		t.Error("want error for an empty filter")
+	}
+}
+
+func TestParseFilterWidensNarrowWindow(t *testing.T) {
+	f, err := parseFilter(`{"from":"2026-12-10T09:00:00","to":"2026-12-10T09:01:00","levels":[],"keywords":[]}`)
+	if err != nil || f.From != "2026-12-10T08:50:30" || f.To != "2026-12-10T09:10:30" {
+		t.Errorf("got %+v, %v", f, err)
+	}
+}
+
+func TestSystemPromptCalendar(t *testing.T) {
+	p := systemPrompt(now, nil)
+	for _, want := range []string{"Now: 2026-12-14T09:30:00 (Monday)", "yesterday (어제) 2026-12-13 (Sunday)", "(그저께) 2026-12-12 (Saturday)"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+}
+
+func TestFilterRulesOverrideModelTime(t *testing.T) {
+	// The model says 22:50-23:10 for 2026-12-13; the question names 12월 10일.
+	fake := &fakeServer{replies: []string{good}}
+	got, err := fake.start(t).Filter(context.Background(), "12월 10일 오전 9시쯤 결제 실패", now, nil)
+	if err != nil || got.From != "2026-12-10T08:30:00" || got.To != "2026-12-10T09:30:00" || got.Keywords[1] != "payment" {
+		t.Errorf("got %+v, %v", got, err)
 	}
 }

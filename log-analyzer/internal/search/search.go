@@ -110,3 +110,20 @@ func Run(sources []Source, q Query) (Result, error) {
 
 // ErrPatternTooLong is returned for a pattern over MaxPatternLen bytes.
 var ErrPatternTooLong = errors.New("search pattern is too long")
+
+// Contains reports whether any entry's message has text, ignoring case.
+// It stops at the first match.
+func Contains(sources []Source, text string) (bool, error) {
+	m, err := newMatcher(Query{Text: text})
+	if err != nil || m == nil {
+		return false, err
+	}
+	for _, src := range sources {
+		for i := range src.Entries {
+			if m.findAll(src.Entries[i].Message, 1) != nil {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}

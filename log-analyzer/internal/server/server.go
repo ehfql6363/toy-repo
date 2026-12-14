@@ -460,7 +460,8 @@ func (s *server) aiStatus(w http.ResponseWriter, r *http.Request) {
 
 type askResponse struct {
 	ai.Filter
-	Text string `json:"text"` // keywords as one regex for the search box
+	Text    string   `json:"text"`    // keywords as one regex for the search box
+	Dropped []string `json:"dropped"` // keywords left out because no loaded log has them
 }
 
 // ask turns a description of a situation into search filters. The UI puts
@@ -499,11 +500,29 @@ func (s *server) ask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, "AI 호출 실패: "+err.Error())
 		return
 	}
+
+	// Keep only keywords that occur in the loaded logs: a small model's
+	// guesses ("죽음") would otherwise widen the OR search with noise.
+	// If none occurs, keep them all so the user sees why nothing matched.
+	sources, _ := s.store.Sources(nil)
+	var found, missing []string
+	for _, k := range f.Keywords {
+		if ok, err := search.Contains(sources, k); err == nil && ok {
+			found = append(found, k)
+		} else {
+			missing = append(missing, k)
+		}
+	}
+	if len(found) > 0 {
+		f.Keywords = found
+	} else {
+		missing = nil
+	}
 	quoted := make([]string, len(f.Keywords))
 	for i, k := range f.Keywords {
 		quoted[i] = regexp.QuoteMeta(k)
 	}
-	writeJSON(w, http.StatusOK, askResponse{Filter: f, Text: strings.Join(quoted, "|")})
+	writeJSON(w, http.StatusOK, askResponse{Filter: f, Text: strings.Join(quoted, "|"), Dropped: missing})
 }
 
 // parseInputTime reads a time from an HTML datetime-local input, in the

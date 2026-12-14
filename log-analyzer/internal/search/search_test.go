@@ -162,3 +162,12 @@ func TestUntimedFileSortsLast(t *testing.T) {
 		t.Errorf("hits = %v, want %v", got, want)
 	}
 }
+
+func TestContains(t *testing.T) {
+	src := sources(t)
+	for text, want := range map[string]bool{"TIMEOUT": true, "Db.query": true, "bye": true, "결제": false, "nothing": false} {
+		if got, err := Contains(src, text); err != nil || got != want {
+			t.Errorf("Contains(%q) = %v, %v; want %v", text, got, err, want)
+		}
+	}
+}

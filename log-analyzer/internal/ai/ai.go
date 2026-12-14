@@ -50,12 +50,38 @@ type Client struct {
 	basic atomic.Bool // the server refused the optional fields once; stop sending them
 }
 
+// minWindow is the narrowest time window a filter keeps.
+const minWindow = 20 * time.Minute
+
 // ErrNotUnderstood means the model gave no valid filter, even when asked again.
 var ErrNotUnderstood = errors.New("the AI answer was not a valid search filter")
 
 // Filter asks the model for search filters for question. now and the file
 // ranges give it the context to resolve "어제" or "10분 전".
 func (c *Client) Filter(ctx context.Context, question string, now time.Time, files []FileRange) (Filter, error) {
+	f, err := c.askModel(ctx, question, now, files)
+	if err != nil {
+		return f, err
+	}
+	if from, to, ok := timeWindow(question, now); ok {
+		f.From, f.To = from.Format(TimeLayout), to.Format(TimeLayout)
+	} else if !reTimeWords.MatchString(question) {
+		f.From, f.To = "", "" // the model made a time up; it would hide every hit
+	}
+	var kw []string
+	for _, k := range f.Keywords {
+		if !genericWords[strings.ToLower(k)] {
+			kw = append(kw, k)
+		}
+	}
+	f.Keywords = kw
+	if f.From == "" && f.To == "" && len(f.Levels) == 0 && len(f.Keywords) == 0 {
+		return Filter{}, ErrNotUnderstood
+	}
+	return f, nil
+}
+
+func (c *Client) askModel(ctx context.Context, question string, now time.Time, files []FileRange) (Filter, error) {
 	msgs := []message{
 		{Role: "system", Content: systemPrompt(now, files)},
 		{Role: "user", Content: question},
@@ -178,17 +204,32 @@ func firstLine(s string) string {
 }
 
 func systemPrompt(now time.Time, files []FileRange) string {
+	day := func(d int) string { return now.AddDate(0, 0, d).Format("2006-01-02 (Monday)") }
 	var b strings.Builder
 	b.WriteString(`You turn a user's description of a problem into search filters for application logs.
+The user writes in Korean; the logs are mostly in English.
 Reply with only one JSON object, no other text:
 {"from": "YYYY-MM-DDTHH:MM:SS" or "", "to": "YYYY-MM-DDTHH:MM:SS" or "", "levels": [...], "keywords": [...]}
+
 Rules:
-- from/to: the time window to look at, in the same local time as "Now". Use "" when no time is mentioned.
-  For "around 23:00" use 22:50:00 to 23:10:00. For "yesterday" without a time use the whole day.
-- levels: any of TRACE, DEBUG, INFO, WARN, ERROR, FATAL. For failures, errors or crashes use ["WARN","ERROR","FATAL"]. Use [] when unsure.
-- keywords: 1 to 6 short words likely to appear in the log lines, in Korean and English (e.g. "결제", "payment"). No sentences.
+- from/to: the time window, in the same local time as "Now". Copy dates from the calendar below; do not compute them.
+  "around 11 PM" (11시쯤) -> 22:50:00 to 23:10:00. "yesterday" (어제) with no time -> the whole day 00:00:00 to 23:59:59.
+  "N minutes ago" (N분 전) -> from Now minus N minutes, minus 5 more, to Now.
+  Night (밤) 7-11 means 19-23; morning (오전/아침) means AM; afternoon (오후) adds 12.
+  Use "" for both when no time is mentioned.
+- levels: TRACE, DEBUG, INFO, WARN, ERROR, FATAL. Failures, errors, crashes -> ["WARN","ERROR","FATAL"]. Otherwise [].
+- keywords: 2 to 8 single words that would appear in the log lines. ENGLISH FIRST, then the Korean word.
+  Include common log synonyms: crash -> "exception", "fatal", "shutdown"; slow -> "slow", "latency", "timeout".
+  Never a sentence. Never a word like "error" or "오류" alone: the level already covers it.
+
+Example. Now: 2026-03-04T15:00:00. Question: 어제 밤 11시쯤 결제가 실패했어요
+{"from":"2026-03-03T22:50:00","to":"2026-03-03T23:10:00","levels":["WARN","ERROR","FATAL"],"keywords":["payment","pay","fail","결제","실패"]}
+Example. Question: DB 연결이 자꾸 끊겨요
+{"from":"","to":"","levels":["WARN","ERROR","FATAL"],"keywords":["db","database","connection","connect","timeout","refused","연결"]}
+
 `)
 	fmt.Fprintf(&b, "Now: %s (%s)\n", now.Format(TimeLayout), now.Format("Monday"))
+	fmt.Fprintf(&b, "Calendar: today (오늘) %s, yesterday (어제) %s, the day before (그저께) %s\n", day(0), day(-1), day(-2))
 	if len(files) > 0 {
 		b.WriteString("Loaded log files and their time ranges:\n")
 		for _, f := range files {
@@ -219,8 +260,17 @@ func parseFilter(answer string) (Filter, error) {
 			return Filter{}, fmt.Errorf("time %q is not in the form YYYY-MM-DDTHH:MM:SS", *t)
 		}
 	}
-	if f.From != "" && f.To != "" && f.From > f.To {
-		return Filter{}, fmt.Errorf("from %s is after to %s", f.From, f.To)
+	if f.From != "" && f.To != "" {
+		from, _ := time.Parse(TimeLayout, f.From)
+		to, _ := time.Parse(TimeLayout, f.To)
+		if from.After(to) {
+			return Filter{}, fmt.Errorf("from %s is after to %s", f.From, f.To)
+		}
+		// Small models often give a one-minute window for "9시쯤"; a log event is rarely that exact.
+		if to.Sub(from) < minWindow {
+			pad := (minWindow - to.Sub(from)) / 2
+			f.From, f.To = from.Add(-pad).Format(TimeLayout), to.Add(pad).Format(TimeLayout)
+		}
 	}
 
 	var lv []string
