@@ -1,0 +1,133 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeServer answers chat requests with the given replies in order and
+// records the requests. A reply that starts with "HTTP " sets the status.
+type fakeServer struct {
+	replies  []string
+	requests []map[string]any
+	auth     []string
+}
+
+func (f *fakeServer) start(t *testing.T) *Client {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		var req map[string]any
+		json.NewDecoder(r.Body).Decode(&req)
+		f.requests = append(f.requests, req)
+		f.auth = append(f.auth, r.Header.Get("Authorization"))
+		reply := f.replies[0]
+		f.replies = f.replies[1:]
+		if code, ok := strings.CutPrefix(reply, "HTTP "); ok {
+			w.WriteHeader(map[string]int{"400": 400, "500": 500}[code])
+			w.Write([]byte(`{"error":"response_format not supported"}`))
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": reply}}}})
+	}))
+	t.Cleanup(srv.Close)
+	return &Client{BaseURL: srv.URL + "/v1/", Model: "m"}
+}
+
+var now = time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+
+const good = `{"from":"2026-12-13T22:50:00","to":"2026-12-13T23:10:00","levels":["ERROR","FATAL"],"keywords":["결제","payment"]}`
+
+var goodFilter = Filter{From: "2026-12-13T22:50:00", To: "2026-12-13T23:10:00", Levels: []string{"ERROR", "FATAL"}, Keywords: []string{"결제", "payment"}}
+
+func TestFilter(t *testing.T) {
+	tests := []struct {
+		name     string
+		replies  []string
+		want     Filter
+		wantErr  error
+		requests int
+	}{
+		{name: "valid json", replies: []string{good}, want: goodFilter, requests: 1},
+		{name: "json wrapped in a code fence and prose", replies: []string{"Sure:\n```json\n" + good + "\n```\nHope it helps."}, want: goodFilter, requests: 1},
+		{name: "invalid then valid on retry", replies: []string{"I think it was yesterday", good}, want: goodFilter, requests: 2},
+		{name: "bad time then valid", replies: []string{`{"from":"yesterday","to":"","levels":[],"keywords":["x"]}`, good}, want: goodFilter, requests: 2},
+		{name: "invalid twice", replies: []string{"no", "still no"}, wantErr: ErrNotUnderstood, requests: 2},
+		{name: "server error is not retried as a parse failure", replies: []string{"HTTP 500"}, wantErr: errors.New("any"), requests: 1},
+		{
+			name:    "unknown levels and blank keywords are dropped",
+			replies: []string{`{"from":"","to":"","levels":["error","CRITICAL"],"keywords":[" timeout ",""]}`},
+			want:    Filter{Levels: []string{"ERROR"}, Keywords: []string{"timeout"}}, requests: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeServer{replies: tt.replies}
+			got, err := fake.start(t).Filter(context.Background(), "어제 밤 11시쯤 결제 실패", now, []FileRange{{"app.log", "2026-12-13 00:00:00.000", "2026-12-14 09:00:00.000"}})
+			if tt.wantErr != nil {
+				if err == nil || (errors.Is(tt.wantErr, ErrNotUnderstood) && !errors.Is(err, ErrNotUnderstood)) {
+					t.Fatalf("err = %v, want %v", err, tt.wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+			if len(fake.requests) != tt.requests {
+				t.Errorf("requests = %d, want %d", len(fake.requests), tt.requests)
+			}
+		})
+	}
+}
+
+func TestFilterRequest(t *testing.T) {
+	fake := &fakeServer{replies: []string{good}}
+	c := fake.start(t)
+	c.APIKey = "k-123"
+	if _, err := c.Filter(context.Background(), "q", now, []FileRange{{"app.log", "a", "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	req := fake.requests[0]
+	if fake.auth[0] != "Bearer k-123" || req["model"] != "m" || req["temperature"] != float64(0) || req["response_format"] == nil {
+		t.Errorf("request = %v, auth %q", req, fake.auth[0])
+	}
+	system := req["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.Contains(system, "Now: 2026-12-14T09:30:00 (Monday)") || !strings.Contains(system, "- app.log: a ~ b") {
+		t.Errorf("system prompt lacks context:\n%s", system)
+	}
+}
+
+func TestFilterWithoutResponseFormat(t *testing.T) {
+	// The server refuses response_format: retry without it, then never send it again.
+	fake := &fakeServer{replies: []string{"HTTP 400", good, good}}
+	c := fake.start(t)
+	for i := 0; i < 2; i++ {
+		if _, err := c.Filter(context.Background(), "q", now, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(i int) bool { return fake.requests[i]["response_format"] != nil }
+	if len(fake.requests) != 3 || !has(0) || has(1) || has(2) {
+		t.Errorf("response_format sent: %v %v %v", has(0), has(1), has(2))
+	}
+	if fake.auth[0] != "" {
+		t.Errorf("auth header sent without a key: %q", fake.auth[0])
+	}
+}
+
+func TestParseFilterRejectsReversedRange(t *testing.T) {
+	if _, err := parseFilter(`{"from":"2026-12-14T10:00:00","to":"2026-12-14T09:00:00","levels":[],"keywords":[]}`); err == nil {
+		t.Error("want error for from after to")
+	}
+	if _, err := parseFilter(`{"from":"","to":"","levels":[],"keywords":[]}`); err == nil {
+		t.Error("want error for an empty filter")
+	}
+}

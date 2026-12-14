@@ -13,6 +13,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/ai"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/parser"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/search"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
@@ -376,5 +377,40 @@ func TestDeleteDropsCachedHits(t *testing.T) {
 	s.deleteFile(rec, req)
 	if rec.Code != http.StatusNoContent || s.cache.res.Hits != nil || s.cache.key != "" {
 		t.Fatalf("status %d, cached hits %d: cache still holds the deleted file", rec.Code, len(s.cache.res.Hits))
+	}
+}
+
+func TestAsk(t *testing.T) {
+	fakeAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{
+			"content": `{"from":"2026-12-13T22:50:00","to":"2026-12-13T23:10:00","levels":["ERROR"],"keywords":["결제","a.b"]}`}}}})
+	}))
+	defer fakeAI.Close()
+
+	off, _ := newTestServer(1 << 20)
+	if rec := do(t, off, httptest.NewRequest("GET", "/api/ai", nil)); !strings.Contains(rec.Body.String(), `"enabled":false`) {
+		t.Errorf("status without AI: %s", rec.Body)
+	}
+	ask := func(h http.Handler, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/api/ask", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		return do(t, h, req)
+	}
+	if rec := ask(off, `{"question":"x"}`); rec.Code != http.StatusNotFound {
+		t.Errorf("ask without AI: status %d", rec.Code)
+	}
+
+	h := New(Config{MaxUploadBytes: 1 << 20, Loc: time.UTC, AI: &ai.Client{BaseURL: fakeAI.URL, Model: "m"}}, store.New(), fstest.MapFS{})
+	rec := ask(h, `{"question":"어제 밤 11시쯤 결제 실패"}`)
+	var got askResponse
+	json.Unmarshal(rec.Body.Bytes(), &got)
+	if rec.Code != http.StatusOK || got.From != "2026-12-13T22:50:00" || got.Text != `결제|a\.b` || got.Levels[0] != "ERROR" {
+		t.Errorf("ask: status %d, %+v", rec.Code, got)
+	}
+	if rec := ask(h, `{"question":"  "}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("blank question: status %d", rec.Code)
+	}
+	if rec := ask(h, `{"question":"`+strings.Repeat("가", 1001)+`"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("long question: status %d", rec.Code)
 	}
 }

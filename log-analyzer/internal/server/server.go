@@ -13,12 +13,14 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/ai"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/parser"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/search"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
@@ -30,6 +32,7 @@ type Config struct {
 	MaxDataBytes   int64          // cap on the estimated memory of all stored files; 0 means none
 	Loc            *time.Location // zone for timestamps without one, and for display
 	AllowedHosts   []string       // host names accepted besides localhost, 127.0.0.1 and ::1
+	AI             *ai.Client     // nil turns the "describe the situation" search off
 }
 
 const (
@@ -98,6 +101,8 @@ func New(cfg Config, st *store.Store, static fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/files", s.uploadFiles)
 	mux.HandleFunc("DELETE /api/files/{id}", s.deleteFile)
 	mux.HandleFunc("POST /api/search", s.search)
+	mux.HandleFunc("GET /api/ai", s.aiStatus)
+	mux.HandleFunc("POST /api/ask", s.ask)
 	mux.Handle("GET /", http.FileServerFS(static))
 	return s.guard(mux)
 }
@@ -443,6 +448,62 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *server) aiStatus(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"enabled": s.cfg.AI != nil}
+	if s.cfg.AI != nil {
+		out["model"] = s.cfg.AI.Model
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type askResponse struct {
+	ai.Filter
+	Text string `json:"text"` // keywords as one regex for the search box
+}
+
+// ask turns a description of a situation into search filters. The UI puts
+// them in the search form, so the user sees and can fix them, and searches.
+func (s *server) ask(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AI == nil {
+		writeError(w, http.StatusNotFound, "AI가 설정되지 않았습니다. -ai-model 옵션으로 켜세요")
+		return
+	}
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "Content-Type은 application/json이어야 합니다")
+		return
+	}
+	var req struct {
+		Question string `json:"question"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "요청 형식이 잘못되었습니다: "+err.Error())
+		return
+	}
+	if req.Question = strings.TrimSpace(req.Question); req.Question == "" || utf8.RuneCountInString(req.Question) > 1000 {
+		writeError(w, http.StatusBadRequest, "상황 설명은 1~1000자로 적어 주세요")
+		return
+	}
+
+	var files []ai.FileRange
+	for _, f := range s.store.List() {
+		files = append(files, ai.FileRange{Name: f.Name, First: s.formatTime(f.First), Last: s.formatTime(f.Last)})
+	}
+	f, err := s.cfg.AI.Filter(r.Context(), req.Question, time.Now().In(s.cfg.Loc), files)
+	if errors.Is(err, ai.ErrNotUnderstood) {
+		writeError(w, http.StatusUnprocessableEntity, "AI가 검색 조건을 만들지 못했습니다. 다르게 표현해 보세요")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "AI 호출 실패: "+err.Error())
+		return
+	}
+	quoted := make([]string, len(f.Keywords))
+	for i, k := range f.Keywords {
+		quoted[i] = regexp.QuoteMeta(k)
+	}
+	writeJSON(w, http.StatusOK, askResponse{Filter: f, Text: strings.Join(quoted, "|")})
 }
 
 // parseInputTime reads a time from an HTML datetime-local input, in the

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ehfql6363/toy-repo/log-analyzer/internal/ai"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/server"
 	"github.com/ehfql6363/toy-repo/log-analyzer/internal/store"
 )
@@ -25,6 +26,8 @@ func main() {
 	maxUploadMB := flag.Int64("max-upload-mb", 1024, "largest upload request as sent (compressed), in MB")
 	maxMemoryMB := flag.Int64("max-memory-mb", 2048, "estimated memory for all loaded logs, in MB; 0 means no limit")
 	allowHosts := flag.String("allow-host", "", "extra comma-separated host names to accept in the Host header")
+	aiURL := flag.String("ai-url", "http://127.0.0.1:11434/v1", "OpenAI-compatible API base URL: local Ollama or a company AI gateway")
+	aiModel := flag.String("ai-model", "", "chat model for \"describe the situation\" search, e.g. qwen3:4b; empty turns it off. The API key, if any, is read from LOG_ANALYZER_AI_KEY")
 	tz := flag.String("tz", "", "IANA time zone for timestamps without a zone, e.g. Asia/Seoul (default: system zone)")
 	flag.Parse()
 
@@ -53,11 +56,18 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	var aiClient *ai.Client
+	if *aiModel != "" {
+		// The key comes from the environment so it does not show in the process list.
+		aiClient = &ai.Client{BaseURL: *aiURL, Model: *aiModel, APIKey: os.Getenv("LOG_ANALYZER_AI_KEY"), HTTP: &http.Client{Timeout: 3 * time.Minute}}
+		fmt.Printf("AI: %s (%s)\n", *aiModel, *aiURL)
+	}
 	handler := server.New(server.Config{
 		MaxUploadBytes: *maxUploadMB << 20,
 		MaxDataBytes:   *maxMemoryMB << 20,
 		Loc:            loc,
 		AllowedHosts:   hosts,
+		AI:             aiClient,
 	}, store.New(), static)
 
 	srv := &http.Server{

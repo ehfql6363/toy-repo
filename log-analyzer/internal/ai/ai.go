@@ -1,0 +1,239 @@
+// Package ai turns a description of a situation ("어제 밤 11시쯤 결제가
+// 실패했어") into search filters, using a chat model behind an
+// OpenAI-compatible API: a local Ollama (http://127.0.0.1:11434/v1) or a
+// company AI gateway. Only the question, the current time and the files'
+// time ranges are sent; log lines never leave this program.
+package ai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// TimeLayout is the layout of Filter.From and Filter.To, the same as an
+// HTML datetime-local input with seconds.
+const TimeLayout = "2006-01-02T15:04:05"
+
+// Levels the model may choose from.
+var levels = []string{"TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"}
+
+// Filter is what the model answers: search filters for the log UI.
+// Empty From, To or Levels mean no filter.
+type Filter struct {
+	From     string   `json:"from"`
+	To       string   `json:"to"`
+	Levels   []string `json:"levels"`
+	Keywords []string `json:"keywords"`
+}
+
+// FileRange tells the model which times the loaded logs cover.
+type FileRange struct {
+	Name, First, Last string
+}
+
+// Client calls the chat completions endpoint at BaseURL.
+type Client struct {
+	BaseURL string // e.g. http://127.0.0.1:11434/v1
+	Model   string
+	APIKey  string // sent as a Bearer token when set
+	HTTP    *http.Client
+
+	noSchema atomic.Bool // the server refused response_format once; stop sending it
+}
+
+// ErrNotUnderstood means the model gave no valid filter, even when asked again.
+var ErrNotUnderstood = errors.New("the AI answer was not a valid search filter")
+
+// Filter asks the model for search filters for question. now and the file
+// ranges give it the context to resolve "어제" or "10분 전".
+func (c *Client) Filter(ctx context.Context, question string, now time.Time, files []FileRange) (Filter, error) {
+	msgs := []message{
+		{Role: "system", Content: systemPrompt(now, files)},
+		{Role: "user", Content: question},
+	}
+	answer, err := c.chat(ctx, msgs)
+	if err != nil {
+		return Filter{}, err
+	}
+	f, err := parseFilter(answer)
+	if err == nil {
+		return f, nil
+	}
+
+	// Ask once more, saying what was wrong.
+	msgs = append(msgs,
+		message{Role: "assistant", Content: answer},
+		message{Role: "user", Content: "That answer is invalid: " + err.Error() + ". Reply with only the JSON object."})
+	answer, err2 := c.chat(ctx, msgs)
+	if err2 != nil {
+		return Filter{}, err2
+	}
+	if f, err = parseFilter(answer); err != nil {
+		return Filter{}, fmt.Errorf("%w: %v", ErrNotUnderstood, err)
+	}
+	return f, nil
+}
+
+type message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+var schema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "from": {"type": "string"},
+    "to": {"type": "string"},
+    "levels": {"type": "array", "items": {"type": "string", "enum": ["TRACE","DEBUG","INFO","WARN","ERROR","FATAL"]}},
+    "keywords": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["from", "to", "levels", "keywords"],
+  "additionalProperties": false
+}`)
+
+// chat sends one chat completion request and returns the reply text.
+// It sends a JSON schema in response_format; a server that refuses it gets
+// the request again without it, and never gets it again.
+func (c *Client) chat(ctx context.Context, msgs []message) (string, error) {
+	req := map[string]any{"model": c.Model, "messages": msgs, "temperature": 0, "stream": false}
+	if !c.noSchema.Load() {
+		req["response_format"] = map[string]any{
+			"type":        "json_schema",
+			"json_schema": map[string]any{"name": "log_filter", "strict": true, "schema": schema},
+		}
+	}
+	text, status, err := c.post(ctx, req)
+	if err != nil && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && req["response_format"] != nil {
+		c.noSchema.Store(true)
+		delete(req, "response_format")
+		text, _, err = c.post(ctx, req)
+	}
+	return text, err
+}
+
+func (c *Client) post(ctx context.Context, body map[string]any) (string, int, error) {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return "", 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.BaseURL, "/")+"/chat/completions", bytes.NewReader(b))
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	httpClient := c.HTTP
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", 0, fmt.Errorf("AI server unreachable: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", resp.StatusCode, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", resp.StatusCode, fmt.Errorf("AI server answered %d: %s", resp.StatusCode, firstLine(string(raw)))
+	}
+	var out struct {
+		Choices []struct {
+			Message message `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || len(out.Choices) == 0 {
+		return "", resp.StatusCode, fmt.Errorf("AI server sent an unexpected response: %s", firstLine(string(raw)))
+	}
+	return out.Choices[0].Message.Content, resp.StatusCode, nil
+}
+
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(strings.TrimSpace(s), "\n")
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+func systemPrompt(now time.Time, files []FileRange) string {
+	var b strings.Builder
+	b.WriteString(`You turn a user's description of a problem into search filters for application logs.
+Reply with only one JSON object, no other text:
+{"from": "YYYY-MM-DDTHH:MM:SS" or "", "to": "YYYY-MM-DDTHH:MM:SS" or "", "levels": [...], "keywords": [...]}
+Rules:
+- from/to: the time window to look at, in the same local time as "Now". Use "" when no time is mentioned.
+  For "around 23:00" use 22:50:00 to 23:10:00. For "yesterday" without a time use the whole day.
+- levels: any of TRACE, DEBUG, INFO, WARN, ERROR, FATAL. For failures, errors or crashes use ["WARN","ERROR","FATAL"]. Use [] when unsure.
+- keywords: 1 to 6 short words likely to appear in the log lines, in Korean and English (e.g. "결제", "payment"). No sentences.
+`)
+	fmt.Fprintf(&b, "Now: %s (%s)\n", now.Format(TimeLayout), now.Format("Monday"))
+	if len(files) > 0 {
+		b.WriteString("Loaded log files and their time ranges:\n")
+		for _, f := range files {
+			fmt.Fprintf(&b, "- %s: %s ~ %s\n", f.Name, f.First, f.Last)
+		}
+	}
+	return b.String()
+}
+
+// parseFilter reads the model's answer. It takes the text from the first
+// "{" to the last "}", so code fences or a sentence around the JSON do
+// not matter, then checks every field.
+func parseFilter(answer string) (Filter, error) {
+	start, end := strings.Index(answer, "{"), strings.LastIndex(answer, "}")
+	if start < 0 || end < start {
+		return Filter{}, errors.New("no JSON object found")
+	}
+	var f Filter
+	if err := json.Unmarshal([]byte(answer[start:end+1]), &f); err != nil {
+		return Filter{}, fmt.Errorf("not valid JSON: %v", err)
+	}
+	for _, t := range []*string{&f.From, &f.To} {
+		*t = strings.TrimSpace(*t)
+		if *t == "" {
+			continue
+		}
+		if _, err := time.Parse(TimeLayout, *t); err != nil {
+			return Filter{}, fmt.Errorf("time %q is not in the form YYYY-MM-DDTHH:MM:SS", *t)
+		}
+	}
+	if f.From != "" && f.To != "" && f.From > f.To {
+		return Filter{}, fmt.Errorf("from %s is after to %s", f.From, f.To)
+	}
+
+	var lv []string
+	for _, l := range f.Levels {
+		l = strings.ToUpper(strings.TrimSpace(l))
+		for _, known := range levels {
+			if l == known {
+				lv = append(lv, l)
+				break
+			}
+		}
+	}
+	f.Levels = lv
+
+	var kw []string
+	for _, k := range f.Keywords {
+		if k = strings.TrimSpace(k); k != "" && len(k) <= 100 && len(kw) < 10 {
+			kw = append(kw, k)
+		}
+	}
+	f.Keywords = kw
+	if f.From == "" && f.To == "" && len(f.Levels) == 0 && len(f.Keywords) == 0 {
+		return Filter{}, errors.New("all fields are empty")
+	}
+	return f, nil
+}

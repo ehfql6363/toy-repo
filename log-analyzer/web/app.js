@@ -14,6 +14,7 @@ const state = {
   query: null,         // last query sent, reused by "더 보기"
   shown: 0,
   seq: 0,              // drops responses that a newer search has overtaken
+  ai: false,           // server has a model configured
 };
 
 function el(tag, attrs = {}, ...children) {
@@ -103,6 +104,7 @@ function renderFiles() {
   const has = state.files.length > 0;
   $('#files-section').hidden = !has;
   $('#filters').hidden = !has;
+  $('#ask-section').hidden = !has || !state.ai;
   if (!has) $('#results-section').hidden = true;
 
   const tbody = $('#files tbody');
@@ -282,8 +284,51 @@ function setupSearch() {
   });
 }
 
+// ---- AI: situation → search form ----
+
+// The AI only fills the search form; the user sees the filters and can edit them.
+async function ask() {
+  const question = $('#question').value.trim();
+  const status = $('#ask-status');
+  if (!question) return setStatus(status, '상황을 입력하세요', true);
+  $('#ask-btn').disabled = true;
+  setStatus(status, 'AI가 검색 조건을 만드는 중… (CPU에서는 1분 넘게 걸릴 수 있습니다)');
+  try {
+    const f = await api('/api/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+    $('#from').value = f.from || '';
+    $('#to').value = f.to || '';
+    const levels = f.levels && f.levels.length ? new Set(f.levels) : null;
+    for (const c of document.querySelectorAll('#levels input')) c.checked = !levels || levels.has(c.value);
+    $('#text').value = f.text;
+    $('#regex').checked = true;
+    $('#case').checked = false;
+    $('#word').checked = false;
+    setStatus(status, '검색 조건을 채웠습니다. 아래에서 확인하고 고칠 수 있습니다');
+    runSearch();
+  } catch (err) {
+    setStatus(status, err.message, true);
+  } finally {
+    $('#ask-btn').disabled = false;
+  }
+}
+
+function setupAsk() {
+  $('#ask-form').addEventListener('submit', (e) => { e.preventDefault(); ask(); });
+  api('/api/ai').then((s) => {
+    if (!s.enabled) return;
+    state.ai = true;
+    $('#ask-section').hidden = !state.files.length;
+    $('#ask-btn').title = `모델: ${s.model}`;
+  }).catch(() => { /* AI is optional */ });
+}
+
 setupUpload();
 setupLevels();
 setupSearch();
+setupAsk();
 refreshFiles().then(() => { if (state.files.length) runSearch(); })
   .catch((err) => setStatus($('#upload-status'), err.message, true));
