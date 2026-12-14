@@ -162,11 +162,6 @@ func to24(h int, period string) int {
 		case h >= 6:
 			return h + 12
 		}
-	default:
-		// shortcut: a bare "3시" is read as 15:00 (office hours); ask the user if this misleads.
-		if h >= 1 && h <= 6 {
-			return h + 12
-		}
 	}
-	return h
+	return h // no 오전/오후 or other part of day: read as 24-hour time, "3시" is 03:00
 }
