@@ -75,7 +75,7 @@ func main() {
 		return day(-1, h, m), "어제"
 	}
 	loginAt, loginDay := early(3, 10)
-	batchAt, batchDay := early(2, 40)
+	batchAt, batchDay := early(2, 10)
 	start := now.AddDate(0, 0, -*days)
 	hourAgo := now.Add(-time.Hour)
 

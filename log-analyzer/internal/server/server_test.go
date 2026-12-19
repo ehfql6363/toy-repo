@@ -504,3 +504,35 @@ func TestContext(t *testing.T) {
 		t.Errorf("missing file: %d", rec.Code)
 	}
 }
+
+func TestCauses(t *testing.T) {
+	h, _ := newTestServer(1 << 20)
+	var lines strings.Builder
+	for i := 0; i < 50; i++ {
+		fmt.Fprintf(&lines, "2026-12-10 06:%02d:00 INFO 주문 처리 orderId=%d\n", i, i)
+	}
+	lines.WriteString("2026-12-10 06:40:00 INFO 설정 변경 timeout=3000 -> 300 by=admin\n")
+	do(t, h, uploadReq(t, upload{"a.log", []byte(lines.String())}))
+
+	post := func(body string) *httptest.ResponseRecorder {
+		r := searchReq(body)
+		r.URL.Path = "/api/causes"
+		return do(t, h, r)
+	}
+	// Text and level filters are ignored: the INFO line must still come back.
+	rec := post(`{"from":"2026-12-10T06:45","to":"2026-12-10T06:50","text":"zzz","levels":["ERROR"]}`)
+	var got []causeJSON
+	json.Unmarshal(rec.Body.Bytes(), &got)
+	if rec.Code != 200 || len(got) != 1 || got[0].Line != 51 || !strings.Contains(got[0].Reason, "설정 변경") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	for body, want := range map[string]int{
+		`{}`: 400,
+		`{"from":"2026-12-10T00:00","to":"2026-12-10T23:00"}`: 400,
+		`{"to":"2026-12-10T06:50"}`:                           200,
+	} {
+		if rec := post(body); rec.Code != want {
+			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+		}
+	}
+}

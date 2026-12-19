@@ -109,6 +109,7 @@ func New(cfg Config, st *store.Store, static fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/files/{id}/context", s.context)
 	mux.HandleFunc("GET /api/ai", s.aiStatus)
 	mux.HandleFunc("POST /api/ask", s.ask)
+	mux.HandleFunc("POST /api/causes", s.causes)
 	mux.Handle("GET /", http.FileServerFS(static))
 	return s.guard(mux)
 }
@@ -461,6 +462,47 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 			Time: s.formatTime(h.Entry.Time), Level: levelName(h.Entry.Level),
 			Message: h.Entry.Message, Highlights: utf16Ranges(h.Entry.Message, h.Ranges),
 		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// maxCauseWindow keeps Causes from templating a whole multi-day log.
+const maxCauseWindow = 6 * time.Hour
+
+type causeJSON struct {
+	hitJSON
+	Reason string `json:"reason"`
+}
+
+// causes lists rare lines in and just before the searched time range.
+// It uses the request's files and time range only; text and level
+// filters would hide the INFO line that is often the real cause.
+func (s *server) causes(w http.ResponseWriter, r *http.Request) {
+	req, q, ok := s.readSearch(w, r)
+	if !ok {
+		return
+	}
+	switch {
+	case q.From.IsZero() && q.To.IsZero():
+		writeError(w, http.StatusBadRequest, "원인 후보를 보려면 시작·종료 시각이 필요합니다")
+		return
+	case q.From.IsZero():
+		q.From = q.To.Add(-time.Hour)
+	case q.To.IsZero():
+		q.To = q.From.Add(time.Hour)
+	}
+	if q.To.Sub(q.From) > maxCauseWindow {
+		writeError(w, http.StatusBadRequest, "원인 후보는 6시간 이내 범위에서만 찾습니다. 시간 범위를 좁혀 주세요")
+		return
+	}
+	sources, _ := s.store.Sources(req.Files)
+	out := []causeJSON{}
+	for _, c := range search.Causes(sources, q.From, q.To, 10) {
+		out = append(out, causeJSON{hitJSON{
+			FileID: c.SourceID, File: c.SourceName, Line: c.Entry.Line,
+			Time: s.formatTime(c.Entry.Time), Level: levelName(c.Entry.Level),
+			Message: c.Entry.Message, Highlights: [][2]int{},
+		}, c.Reason})
 	}
 	writeJSON(w, http.StatusOK, out)
 }

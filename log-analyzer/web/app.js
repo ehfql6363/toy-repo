@@ -246,6 +246,7 @@ async function runSearch(append = false) {
       : `${res.total.toLocaleString()}건 중 ${state.shown.toLocaleString()}건 표시`);
     $('#more').hidden = state.shown >= res.total;
     $('#export').hidden = res.total === 0;
+    if (!append) showCauses(state.query, seq);
   } catch (err) {
     if (seq !== state.seq) return;
     setStatus(summary, err.message, true);
@@ -257,6 +258,7 @@ async function runSearch(append = false) {
 function showEmpty(message) {
   state.seq++;
   $('#export').hidden = true;
+  $('#causes').hidden = true;
   state.query = null;
   for (const l of LEVELS) $(`#count-${l}`).textContent = '';
   setStatus($('#summary'), message, true);
@@ -280,9 +282,14 @@ function highlight(text, ranges) {
 function renderHits(hits, append) {
   const tbody = $('#results tbody');
   if (!append) tbody.replaceChildren();
+  tbody.append(clickableRows(hits, (h) => highlight(h.message, h.highlights)));
+}
+
+// clickableRows builds result rows that open their context on click or Enter.
+function clickableRows(hits, message) {
   const rows = document.createDocumentFragment();
   for (const h of hits) {
-    const tr = hitRow(h, highlight(h.message, h.highlights));
+    const tr = hitRow(h, message(h));
     tr.classList.add('hit');
     tr.tabIndex = 0;
     tr.title = '앞뒤 로그 보기';
@@ -290,7 +297,35 @@ function renderHits(hits, append) {
     tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') toggleContext(tr, h); });
     rows.append(tr);
   }
-  tbody.append(rows);
+  return rows;
+}
+
+// showCauses lists rare lines around the searched time range. It needs a
+// time range: without one there is no incident to look before.
+async function showCauses(q, seq) {
+  const box = $('#causes');
+  const tbody = $('#cause-table tbody');
+  box.hidden = !(q.from || q.to);
+  tbody.replaceChildren();
+  if (box.hidden) return;
+  const status = $('#causes-status');
+  setStatus(status, '찾는 중…');
+  try {
+    const causes = await api('/api/causes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(q),
+    }, '원인 후보 찾는 중…');
+    if (seq !== state.seq) return;
+    setStatus(status, causes.length ? '' : '드문 로그가 없습니다');
+    tbody.append(clickableRows(causes, (c) => {
+      const frag = document.createDocumentFragment();
+      frag.append(el('span', { class: 'reason' }, c.reason), c.message);
+      return frag;
+    }));
+  } catch (err) {
+    if (seq === state.seq) setStatus(status, err.message, true);
+  }
 }
 
 function hitRow(h, message) {
@@ -309,7 +344,7 @@ async function toggleContext(tr, h) {
     tr.classList.remove('open');
     return;
   }
-  const cell = el('td', { colSpan: 4 }, '불러오는 중…');
+  const cell = el('td', { colSpan: tr.children.length }, '불러오는 중…');
   tr.after(el('tr', { class: 'context' }, cell));
   tr.classList.add('open');
   try {

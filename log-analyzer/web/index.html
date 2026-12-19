@@ -74,8 +74,13 @@
       <div id="summary" role="status"></div>
       <button type="button" id="export" hidden>CSV로 저장</button>
     </div>
+    <div id="causes" hidden>
+      <h3>원인 후보 <span class="muted">— 이 시간대와 직전 30분에 드물게 나온 로그 (레벨·검색어와 무관)</span></h3>
+      <div id="causes-status" class="muted" role="status"></div>
+      <table id="cause-table" class="log"><tbody></tbody></table>
+    </div>
     <p class="muted">행을 누르면 그 앞뒤 로그를 볼 수 있습니다.</p>
-    <table id="results">
+    <table id="results" class="log">
       <thead><tr><th>시각</th><th>레벨</th><th>위치</th><th>메시지</th></tr></thead>
       <tbody></tbody>
     </table>

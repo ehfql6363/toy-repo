@@ -20,7 +20,7 @@ A web log analyzer that runs on localhost. It must work inside an air-gapped net
 ```
 main.go              flags, embedding, server start
 internal/parser/     line parsing, format auto-detection, multi-line merging
-internal/search/     filtering, regex matching, time-ordered merging across files
+internal/search/     filtering, regex matching, time-ordered merging across files, cause candidates (rare lines before an incident)
 internal/store/      in-memory store of uploaded files
 internal/ai/         OpenAI-compatible client: situation text -> search filter
 internal/server/     HTTP API and security middleware
