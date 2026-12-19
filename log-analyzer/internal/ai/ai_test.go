@@ -71,7 +71,7 @@ func TestFilter(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeServer{replies: tt.replies}
-			got, err := fake.start(t).Filter(context.Background(), "지난 금요일 결제가 실패해요", now, []FileRange{{"app.log", "2026-12-13 00:00:00.000", "2026-12-14 09:00:00.000"}})
+			got, err := fake.start(t).Filter(context.Background(), "지난 주말 결제가 실패해요", now, []FileRange{{"app.log", "2026-12-13 00:00:00.000", "2026-12-14 09:00:00.000"}})
 			if tt.wantErr != nil {
 				if err == nil || (errors.Is(tt.wantErr, ErrNotUnderstood) && !errors.Is(err, ErrNotUnderstood)) {
 					t.Fatalf("err = %v, want %v", err, tt.wantErr)
