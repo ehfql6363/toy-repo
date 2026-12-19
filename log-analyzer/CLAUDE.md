@@ -25,6 +25,7 @@ internal/store/      in-memory store of uploaded files
 internal/ai/         OpenAI-compatible client: situation text -> search filter
 internal/server/     HTTP API and security middleware
 web/                 static UI (vanilla HTML/CSS/JS, no build step)
+cmd/loggen/          test-log generator: ten realistic files with known incidents, times relative to now
 packaging/           launchers copied into release zips (start.bat, start-with-ai.sh, ...)
 build.sh             release zips for Windows, macOS, Linux into dist/
 README.md            end-user guide in Korean; ships in every zip
@@ -43,6 +44,7 @@ go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .
 ./build.sh 0.1.0                                # release zips in dist/
+go run ./cmd/loggen -out test-logs -mb 200       # ten test logs, 200 MB each, plus 시나리오.txt
 ./log-analyzer -ai-model qwen2.5:3b              # with local Ollama (thinking is turned off per request)
 LOG_ANALYZER_AI_KEY=... ./log-analyzer -ai-url https://ai.example.local/v1 -ai-model <model>
 ```
