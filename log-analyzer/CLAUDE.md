@@ -44,7 +44,7 @@ go test -run=^$ -bench=. ./internal/parser ./internal/search
 go vet ./...
 go build -o log-analyzer .
 ./build.sh 0.1.0                                # release zips in dist/
-go run ./cmd/loggen -out test-logs -mb 200       # ten test logs, 200 MB each, plus 시나리오.txt
+go run ./cmd/loggen -out test-logs -mb 200       # ten test logs, 200 MB each, plus scenario.txt
 ./log-analyzer -ai-model qwen2.5:3b              # with local Ollama (thinking is turned off per request)
 LOG_ANALYZER_AI_KEY=... ./log-analyzer -ai-url https://ai.example.local/v1 -ai-model <model>
 ```

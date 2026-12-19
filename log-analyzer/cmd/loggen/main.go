@@ -117,10 +117,10 @@ func main() {
 		}
 		scenario.WriteString("\r\n")
 	}
-	if err := os.WriteFile(filepath.Join(*out, "시나리오.txt"), []byte(scenario.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(*out, "scenario.txt"), []byte(scenario.String()), 0o644); err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("시나리오:", filepath.Join(*out, "시나리오.txt"))
+	fmt.Println("시나리오:", filepath.Join(*out, "scenario.txt"))
 }
 
 // write fills path with about size bytes (before compression) of entries
