@@ -15,9 +15,11 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // TimeLayout is the layout of Filter.From and Filter.To, the same as an
@@ -150,10 +152,66 @@ func (c *Client) Filter(ctx context.Context, question string, now time.Time, fil
 		}
 	}
 	f.Keywords = kw
+	// A small model often keeps only ERROR, but lockouts, 401s and slow
+	// queries are logged as WARN. Never narrow below WARN.
+	if len(f.Levels) > 0 {
+		for _, l := range []string{"WARN", "ERROR", "FATAL"} {
+			if !slices.Contains(f.Levels, l) {
+				f.Levels = append(f.Levels, l)
+			}
+		}
+	}
 	if f.From == "" && f.To == "" && len(f.Levels) == 0 && len(f.Keywords) == 0 {
 		return Filter{}, ErrNotUnderstood
 	}
 	return f, nil
+}
+
+// stopWords are question words that match too many log lines to help.
+var stopWords = map[string]bool{
+	"로그": true, "원인": true, "확인": true, "지금": true, "시간": true, "사람": true, "고객": true, "계속": true,
+	"이상": true, "장애": true, "서버": true, "서비스": true, "화면": true, "정상": true, "처리": true, "요청": true,
+	"사용자": true, "실행": true, "에러": true, "오류": true, "문제": true,
+}
+
+// QuestionWords lists words of the question that may be in the logs as
+// they are: "메일이" may be logged as "메일", "203.0.113.77" as itself. A
+// 3B model turns them into English ("email", "ip") and misses the line.
+// Each entry holds the forms to try, best first. The caller keeps the
+// first form a loaded log contains.
+func QuestionWords(q string) [][]string {
+	var out [][]string
+	tokens := strings.FieldsFunc(q, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune(".-_", r)
+	})
+	for _, t := range tokens {
+		t = strings.Trim(t, ".-_")
+		rs := []rune(t)
+		switch {
+		case len(rs) == 0:
+		case rs[0] < unicode.MaxASCII:
+			// Only identifiers: IPs, error codes, warehouse W21. Plain English
+			// words the model already gives.
+			if len(rs) >= 3 && strings.ContainsFunc(t, unicode.IsDigit) && !reHHMM.MatchString(t) && !strings.HasSuffix(t, "am") && !strings.HasSuffix(t, "pm") {
+				out = append(out, []string{t})
+			}
+		case unicode.Is(unicode.Hangul, rs[0]) && len(rs) >= 2 && !reTimeWords.MatchString(t) && !reAgo.MatchString(t) && len(clocks(t)) == 0:
+			var forms []string
+			if last := rs[len(rs)-1]; len(rs) > 2 && strings.ContainsRune("이가은는을를에도요의와과로", last) {
+				forms = append(forms, string(rs[:len(rs)-1])) // 메일이 -> 메일
+			} else {
+				forms = append(forms, t)
+			}
+			if len(rs) > 2 {
+				forms = append(forms, string(rs[:2])) // 실패햇어요 -> 실패
+			}
+			forms = slices.DeleteFunc(forms, func(f string) bool { return stopWords[f] || genericWords[f] })
+			if len(forms) > 0 {
+				out = append(out, slices.Compact(forms))
+			}
+		}
+	}
+	return out
 }
 
 func (c *Client) askModel(ctx context.Context, question string, now time.Time, files []FileRange) (Filter, error) {
@@ -363,6 +421,15 @@ func parseFilter(answer string) (Filter, error) {
 		}
 	}
 	f.Keywords = kw
+	// A small model often keeps only ERROR, but lockouts, 401s and slow
+	// queries are logged as WARN. Never narrow below WARN.
+	if len(f.Levels) > 0 {
+		for _, l := range []string{"WARN", "ERROR", "FATAL"} {
+			if !slices.Contains(f.Levels, l) {
+				f.Levels = append(f.Levels, l)
+			}
+		}
+	}
 	if f.From == "" && f.To == "" && len(f.Levels) == 0 && len(f.Keywords) == 0 {
 		return Filter{}, errors.New("all fields are empty")
 	}

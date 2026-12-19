@@ -12,7 +12,7 @@ A web log analyzer that runs on localhost. It must work inside an air-gapped net
 - **AI goes through one OpenAI-compatible client** (`internal/ai`). It talks to Ollama (`-ai-url http://127.0.0.1:11434/v1`, the default) or a company gateway (`-ai-url https://...`).
 - **The API key is read only from the env var `LOG_ANALYZER_AI_KEY`.** Never accept it as a flag, never send it to the browser, never log it.
 - **Only the question, the current time and the files' time ranges go to the AI. Log lines never do.** Sending log text (e.g. for a summary) needs the company's security policy confirmed first.
-- **Times come from rules, not the model, when the rules can read them.** `internal/ai/when.go` reads Korean time words (어제 밤 11시쯤, 10분 전); small models got these wrong in tests. A model time is dropped when the question names no time. Keywords absent from every loaded log are dropped by the server.
+- **Times come from rules, not the model, when the rules can read them.** `internal/ai/when.go` reads Korean time words (어제 밤 11시쯤, 10분 전); small models got these wrong in tests. A model time is dropped when the question names no time. Keywords absent from every loaded log are dropped by the server. Words of the question that a loaded log holds (메일, an IP, W21) are added by the server, and the model's levels are never narrower than WARN/ERROR/FATAL: in tests a 3B model wrote "email" for 메일 and kept only ERROR when the incident was WARN.
 - **Never trust the model's JSON.** `ai.parseFilter` validates every field; the UI only fills the search form so the user can see and edit it.
 
 ## Layout

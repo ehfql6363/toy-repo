@@ -466,6 +466,8 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func first[T any](s []T, n int) []T { return s[:min(n, len(s))] }
+
 // maxCauseWindow keeps Causes from templating a whole multi-day log.
 const maxCauseWindow = 6 * time.Hour
 
@@ -593,6 +595,21 @@ func (s *server) ask(w http.ResponseWriter, r *http.Request) {
 			found = append(found, k)
 		} else {
 			missing = append(missing, k)
+		}
+	}
+	// Add the question's own words that the logs hold: the model writes
+	// "email" where the log says "메일". Capped: each absent word is a full scan.
+	if len(sources) > 0 {
+		for _, forms := range first(ai.QuestionWords(req.Question), 8) {
+			for _, w := range forms {
+				if slices.ContainsFunc(found, func(k string) bool { return strings.EqualFold(k, w) }) {
+					break
+				}
+				if ok, err := search.Contains(sources, w); err == nil && ok {
+					found = append(found, w)
+					break
+				}
+			}
 		}
 	}
 	if len(found) > 0 {

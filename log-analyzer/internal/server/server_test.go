@@ -418,6 +418,13 @@ func TestAsk(t *testing.T) {
 	if got.Text != `a\.b` || len(got.Dropped) != 1 || got.Dropped[0] != "결제" {
 		t.Errorf("grounded ask: %+v", got)
 	}
+	// The question's own words are added when a log holds them.
+	st.Add(store.NewFile("y.log", 1, 1, []parser.Entry{{Line: 1, Message: "메일 발송 실패 to 10.0.5.20"}}))
+	got = askResponse{}
+	json.Unmarshal(ask(h2, `{"question":"메일이 안 갔어요 10.0.5.20"}`).Body.Bytes(), &got)
+	if got.Text != `a\.b|메일|10\.0\.5\.20` {
+		t.Errorf("question words: %+v", got)
+	}
 	if rec := ask(h, `{"question":"  "}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("blank question: status %d", rec.Code)
 	}

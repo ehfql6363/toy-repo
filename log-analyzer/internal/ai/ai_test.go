@@ -46,7 +46,7 @@ var now = time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
 
 const good = `{"from":"2026-12-13T22:50:00","to":"2026-12-13T23:10:00","levels":["ERROR","FATAL"],"keywords":["결제","payment"]}`
 
-var goodFilter = Filter{From: "2026-12-13T22:50:00", To: "2026-12-13T23:10:00", Levels: []string{"ERROR", "FATAL"}, Keywords: []string{"결제", "payment"}}
+var goodFilter = Filter{From: "2026-12-13T22:50:00", To: "2026-12-13T23:10:00", Levels: []string{"ERROR", "FATAL", "WARN"}, Keywords: []string{"결제", "payment"}}
 
 func TestFilter(t *testing.T) {
 	tests := []struct {
@@ -65,7 +65,7 @@ func TestFilter(t *testing.T) {
 		{
 			name:    "unknown levels and blank keywords are dropped",
 			replies: []string{`{"from":"","to":"","levels":["error","CRITICAL"],"keywords":[" timeout ",""]}`},
-			want:    Filter{Levels: []string{"ERROR"}, Keywords: []string{"timeout"}}, requests: 1,
+			want:    Filter{Levels: []string{"ERROR", "WARN", "FATAL"}, Keywords: []string{"timeout"}}, requests: 1,
 		},
 	}
 	for _, tt := range tests {
@@ -185,5 +185,13 @@ func TestCheck(t *testing.T) {
 		if err := (&Client{BaseURL: srv.URL, Model: "m"}).Check(context.Background()); !errors.Is(err, ErrUnreachable) {
 			t.Errorf("closed server: err = %v", err)
 		}
+	}
+}
+
+func TestQuestionWords(t *testing.T) {
+	got := QuestionWords("목요일 오후 두시 메일이 안감, 203.0.113.77 W21 503 at 2am 13:45 결재가 실패햇어요 로그인 로그 좀 ㅠㅠ")
+	want := [][]string{{"메일"}, {"안감"}, {"203.0.113.77"}, {"W21"}, {"503"}, {"결재"}, {"실패햇어", "실패"}, {"로그인"}, {"ㅠㅠ"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
